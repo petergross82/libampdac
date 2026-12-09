@@ -189,6 +189,35 @@ PcmSourceEncoding source_encoding(ampdac_pcm_format format) {
     }
 }
 
+/**
+ * File samples are Left then Right. The cluster names the wire slots.
+ * Only a right-then-left pair is reordered; a zero mask stays file order.
+ */
+void bind_stereo_channel_order(UsbPcmWireFormat &fmt,
+                               const Uac2AsGeneralInfo &as) noexcept {
+    fmt.swap_channels = false;
+    if (fmt.channel_count != 2U) return;
+    const Uac2StereoOrder order =
+            uac2_stereo_order(as.nr_channels, as.bm_channel_config);
+    const char *what = "unspecified, file order Left then Right";
+    int priority = ANDROID_LOG_INFO;
+    if (order == Uac2StereoOrder::LeftThenRight) {
+        what = "Left then Right";
+    } else if (order == Uac2StereoOrder::RightThenLeft) {
+        fmt.swap_channels = true;
+        what = "Right then Left — swapping onto the wire";
+    } else if (order == Uac2StereoOrder::NotAPair) {
+        what = "cluster is not exactly one Left/Right pair — file order kept";
+        priority = ANDROID_LOG_WARN;
+    }
+    __android_log_print(
+            priority, "UsbAudioBridge",
+            "bmChannelConfig=0x%08X nr=%u: %s",
+            as.bm_channel_config,
+            static_cast<unsigned>(as.nr_channels),
+            what);
+}
+
 /** bBitResolution, or the width implied by the slot when the DAC left it 0. */
 uint8_t declared_pcm_bits(const Uac2AsGeneralInfo &as) noexcept {
     if (as.bit_resolution > 0U) return as.bit_resolution;
@@ -967,6 +996,7 @@ extern "C" ampdac_status ampdac_configure_pcm(
             subslot,
             valid_bits,
     };
+    bind_stereo_channel_order(ctx->pcm_wire_format, selected->as_general);
     if (!ctx->pcm_wire_format.is_valid()) {
         set_error("negotiated PCM wire format is invalid");
         return AMPDAC_ERR_FORMAT;
@@ -1093,6 +1123,7 @@ extern "C" ampdac_status ampdac_configure_dsd(
             4,
             ctx->pcm_valid_bit_depth,
     };
+    bind_stereo_channel_order(ctx->pcm_wire_format, selected->as_general);
     (void)ctx->playback_state.transition_to(UsbPlaybackState::Configured);
     session->dsd = true;
     session->native_dsd = native;
@@ -1331,6 +1362,10 @@ extern "C" int ampdac_write(ampdac_session *session, const void *pcm, size_t byt
                 session->dop_marker = format_dop_from_interleaved_dsd(
                         chunk, wire_chunk.data(), frames, session->dop_marker);
             }
+            apply_stereo_channel_order(
+                    wire_chunk.data(),
+                    frames * kDsdStereoWireBytes,
+                    session->ctx->pcm_wire_format);
             const int pushed = push_wire_with_prefill(
                     session,
                     wire_chunk.data(),
@@ -1395,6 +1430,10 @@ extern "C" int ampdac_write(ampdac_session *session, const void *pcm, size_t byt
                               session->pcm_fade_in_left,
                               session->pcm_fade_in_total);
         }
+        apply_stereo_channel_order(
+                wire_chunk.data(),
+                formatted.bytes_written,
+                session->ctx->pcm_wire_format);
 
         /* DeaDBeeF writes a period of zeros before DoP is ready. Those zeros
          * go out as PCM and the DAC sometimes never enters DSD. Hold them

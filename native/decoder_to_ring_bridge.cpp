@@ -801,6 +801,10 @@ void DecoderToRingBridge::pump_loop() noexcept
             }
 
             if (dsd_format_bytes > 0U) {
+                apply_stereo_channel_order(
+                        expanded_chunk.data(),
+                        dsd_format_bytes,
+                        pcm_formatter_.wire_format());
                 if (!ring_->push(expanded_chunk.data(), dsd_format_bytes)) {
                     DRBLOGW("pump_loop: DSD ring push failed for %zu bytes — retrying",
                             dsd_format_bytes);
@@ -834,6 +838,10 @@ void DecoderToRingBridge::pump_loop() noexcept
                 continue;
             }
 
+            apply_stereo_channel_order(
+                    expanded_chunk.data(),
+                    formatted.bytes_written,
+                    pcm_formatter_.wire_format());
             if (!ring_->push(expanded_chunk.data(), formatted.bytes_written)) {
                 DRBLOGW("pump_loop: PCM ring push failed for %zu B",
                         formatted.bytes_written);

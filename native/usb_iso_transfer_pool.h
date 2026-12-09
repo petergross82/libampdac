@@ -678,9 +678,13 @@ public:
     void fill_idle(uint8_t *dst, std::size_t n) noexcept;
 
     /**
-     * Pad [buf+have, buf+need) with silence. DoP padding continues the marker
-     * of the bytes already in [buf, buf+have), so an underrun does not kick
-     * the DAC out of DSD.
+     * Pad [buf+have, buf+need) without splitting a stereo frame.
+     *
+     * PCM padding starts on a frame boundary and repeats the last whole frame,
+     * so a short ring never inserts silence in the middle of (L, R). DoP
+     * padding continues the marker of the bytes already in [buf, buf+have).
+     * `have` itself must be a whole number of frames; the callback guarantees
+     * that by not popping a trailing partial frame out of the ring.
      */
     void fill_gap(uint8_t *buf, std::size_t have, std::size_t need) noexcept;
 
@@ -883,6 +887,12 @@ private:
     std::atomic<bool> stream_is_dop_{false};
     std::atomic<int32_t> last_pcm_l_{0};
     std::atomic<int32_t> last_pcm_r_{0};
+    /// Last whole PCM frame queued for the DAC. Used to hold (L, R) across an
+    /// underrun when the current buffer has no complete frame of its own.
+    /// Touched only on the thread that fills OUT buffers.
+    static constexpr std::size_t kMaxPcmFrameBytes = 32;
+    uint8_t last_pcm_frame_[kMaxPcmFrameBytes]{};
+    uint8_t last_pcm_frame_bytes_ = 0;
     int32_t fade_origin_l_ = 0;
     int32_t fade_origin_r_ = 0;
     int fade_total_ = 0;

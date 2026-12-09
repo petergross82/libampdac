@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 /**
  * Describes the exact integer PCM representation accepted by a negotiated
@@ -19,6 +20,12 @@ struct UsbPcmWireFormat {
     uint8_t channel_count = 0;
     uint8_t subslot_bytes = 4;
     uint8_t valid_bits = 32;
+    /**
+     * File order is Left then Right. Set when the endpoint's bmChannelConfig
+     * puts a right-side position in slot 1 and a left-side position in slot 2.
+     * Producers exchange the two subslots before the bytes enter the ring.
+     */
+    bool swap_channels = false;
 
     /**
      * Returns whether the format can be represented by the direct USB PCM
@@ -42,3 +49,28 @@ struct UsbPcmWireFormat {
         return static_cast<std::size_t>(channel_count) * subslot_bytes;
     }
 };
+
+/**
+ * Exchange the two subslots of every whole stereo frame in [pcm, pcm+bytes).
+ *
+ * No-op unless the endpoint asked for a swap and the buffer is interleaved
+ * stereo. A trailing partial frame is left untouched.
+ */
+inline void apply_stereo_channel_order(
+        uint8_t *pcm,
+        std::size_t bytes,
+        const UsbPcmWireFormat &fmt) noexcept
+{
+    if (pcm == nullptr || !fmt.swap_channels || fmt.channel_count != 2U) return;
+    const std::size_t slot = fmt.subslot_bytes;
+    if (slot == 0U || slot > 8U) return;
+    const std::size_t frame = slot * 2U;
+    if (bytes < frame) return;
+    const std::size_t whole = bytes - (bytes % frame);
+    uint8_t tmp[8];
+    for (std::size_t off = 0; off < whole; off += frame) {
+        std::memcpy(tmp, pcm + off, slot);
+        std::memcpy(pcm + off, pcm + off + slot, slot);
+        std::memcpy(pcm + off + slot, tmp, slot);
+    }
+}

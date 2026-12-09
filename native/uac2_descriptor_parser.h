@@ -198,6 +198,64 @@ struct Uac2AsGeneralInfo {
 };
 
 /**
+ * How a two-channel cluster orders the file's Left and Right samples.
+ *
+ * UAC2 §4.1 walks bmChannelConfig from bit 0 upward. Bit 0 is Front Left and
+ * bit 1 is Front Right, so a standard stereo mask (0x3) is Left then Right
+ * and must not be rearranged. A mask whose first set bit is a right-side
+ * location and whose second is a left-side location is the one case that
+ * has to be swapped. A zero mask does not name an order; callers keep the
+ * file order.
+ */
+enum class Uac2StereoOrder : uint8_t {
+    Unspecified = 0,
+    LeftThenRight = 1,
+    RightThenLeft = 2,
+    NotAPair = 3,
+};
+
+/**
+ * Classify the AS_GENERAL channel cluster for a stereo stream.
+ *
+ * @param nr_channels        bNrChannels. 0 means the descriptor omitted a count.
+ * @param bm_channel_config  bmChannelConfig, host integer from the LE field.
+ */
+[[nodiscard]] inline Uac2StereoOrder uac2_stereo_order(
+        uint8_t nr_channels,
+        uint32_t bm_channel_config) noexcept
+{
+    if (nr_channels != 0U && nr_channels != 2U) return Uac2StereoOrder::NotAPair;
+    if (bm_channel_config == 0U) return Uac2StereoOrder::Unspecified;
+
+    // Sides are named in side_at() from UAC2 §4.1 Table 4-1.
+    // Bits 20..30 are not a left/right pair in the positions this code names.
+    int positions[2] = {-1, -1};
+    int found = 0;
+    for (int bit = 0; bit < 32; ++bit) {
+        if ((bm_channel_config & (1U << bit)) == 0U) continue;
+        if (found < 2) positions[found] = bit;
+        ++found;
+    }
+    // More or fewer than two named locations: the two wire slots are not
+    // this pair, so the file order is left alone.
+    if (found != 2) return Uac2StereoOrder::NotAPair;
+
+    const auto side_at = [](int bit) -> uint8_t {
+        if (bit < 0 || bit >= 20) return 0;
+        static constexpr uint8_t kSide[20] = {
+                1, 2, 0, 0, 1, 2, 1, 2, 0, 1,
+                2, 0, 1, 0, 2, 1, 0, 2, 1, 2,
+        };
+        return kSide[bit];
+    };
+    const uint8_t first = side_at(positions[0]);
+    const uint8_t second = side_at(positions[1]);
+    if (first == 1U && second == 2U) return Uac2StereoOrder::LeftThenRight;
+    if (first == 2U && second == 1U) return Uac2StereoOrder::RightThenLeft;
+    return Uac2StereoOrder::NotAPair;
+}
+
+/**
  * All critical information about a UAC2 AudioStreaming alternate setting that
  * carries a valid isochronous OUT endpoint.
  *

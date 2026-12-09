@@ -664,8 +664,12 @@ void iso_transfer_callback(libusb_transfer *transfer)
     //
     // ### Underrun path (ring is partially or completely empty)
     //
-    //   1. Pop as many bytes as are currently available (partial fill).
-    //   2. Pad the remainder with the idle byte to keep the transfer length.
+    //   1. Pop only whole frames. A trailing partial frame stays in the ring
+    //      until the producer finishes it — consuming it and then padding
+    //      would leave the next URB starting mid-frame, and Left/Right stay
+    //      swapped for the rest of the track. Packed 24-bit stereo is 6 bytes,
+    //      which does not divide a power-of-two ring, so this tail is real.
+    //   2. Pad the remainder from the frame boundary, repeating the last frame.
     //   3. Increment the underrun counter for out-of-band monitoring.
 
     // Reinterpret libusb's unsigned char* as uint8_t* for pop().
@@ -688,10 +692,12 @@ void iso_transfer_callback(libusb_transfer *transfer)
             // producer pushed data between the failed pop() and this size() call.
             // Writing more than `required` bytes into the transfer buffer is a
             // memory safety violation; the cap makes the partial pop safe.
-            const std::size_t partial = std::min(ring->size(), required);
+            const uint32_t bpf = slot->pool->config().bytes_per_audio_frame;
+            std::size_t partial = std::min(ring->size(), required);
+            if (bpf > 1U) partial -= partial % bpf;
 
             if (partial > 0) {
-                // Partial fill: copy available bytes to the front of the buffer.
+                // Whole frames only. The leftover bytes stay at the read head.
                 ring->pop(buf8, partial);
             }
             // Pad whatever the ring could not supply. DoP padding continues
@@ -1518,14 +1524,19 @@ void IsoTransferPool::note_pcm_tail(const uint8_t *buf, std::size_t n) noexcept
 {
     if (buf == nullptr || idle_is_dop()) return;
     if (silence_byte_.load(std::memory_order_relaxed) != 0) return;
-    if (cfg_.bytes_per_audio_frame != 8U || n < 8U) return;
-    const std::size_t off = (n - (n % 8U)) - 8U;
-    int32_t left = 0;
-    int32_t right = 0;
-    std::memcpy(&left, buf + off, 4);
-    std::memcpy(&right, buf + off + 4, 4);
-    last_pcm_l_.store(left, std::memory_order_relaxed);
-    last_pcm_r_.store(right, std::memory_order_relaxed);
+    const std::size_t bpf = cfg_.bytes_per_audio_frame;
+    if (bpf == 0U || bpf > kMaxPcmFrameBytes || n < bpf) return;
+    const std::size_t off = (n - (n % bpf)) - bpf;
+    std::memcpy(last_pcm_frame_, buf + off, bpf);
+    last_pcm_frame_bytes_ = static_cast<uint8_t>(bpf);
+    if (bpf == 8U) {
+        int32_t left = 0;
+        int32_t right = 0;
+        std::memcpy(&left, buf + off, 4);
+        std::memcpy(&right, buf + off + 4, 4);
+        last_pcm_l_.store(left, std::memory_order_relaxed);
+        last_pcm_r_.store(right, std::memory_order_relaxed);
+    }
 }
 
 void IsoTransferPool::request_pcm_fade(int frames) noexcept
@@ -1582,28 +1593,30 @@ void IsoTransferPool::fill_gap(uint8_t *buf, std::size_t have, std::size_t need)
 {
     if (buf == nullptr || need <= have) return;
     if (!idle_is_dop()) {
-        /* A hole of digital zeros is a tick. Hold the last sample across it. */
-        if (cfg_.bytes_per_audio_frame == 8U) {
-            uint8_t frame[8];
-            std::size_t dst = have;
-            if (have >= 8U) {
-                dst = have - (have % 8U);
-                std::memcpy(frame, buf + dst - 8U, 8U);
+        /* A hole of digital zeros is a tick. Hold the last whole frame.
+         * Padding starts on a frame boundary so a 6-byte packed-24 frame
+         * cannot be torn: the next URB still begins on Left. */
+        const std::size_t bpf = cfg_.bytes_per_audio_frame;
+        if (bpf == 0U) {
+            fill_idle(buf + have, need - have);
+            return;
+        }
+        std::size_t dst = have - (have % bpf);
+        if (bpf <= kMaxPcmFrameBytes &&
+            (dst >= bpf || last_pcm_frame_bytes_ == bpf)) {
+            uint8_t frame[kMaxPcmFrameBytes];
+            if (dst >= bpf) {
+                std::memcpy(frame, buf + dst - bpf, bpf);
             } else {
-                const int32_t left = last_pcm_l_.load(std::memory_order_relaxed);
-                const int32_t right = last_pcm_r_.load(std::memory_order_relaxed);
-                std::memcpy(frame, &left, 4U);
-                std::memcpy(frame + 4U, &right, 4U);
+                std::memcpy(frame, last_pcm_frame_, bpf);
                 dst = 0;
             }
-            while (dst + 8U <= need) {
-                std::memcpy(buf + dst, frame, 8U);
-                dst += 8U;
+            while (dst + bpf <= need) {
+                std::memcpy(buf + dst, frame, bpf);
+                dst += bpf;
             }
-            if (dst < need) std::memset(buf + dst, 0, need - dst);
-        } else {
-            fill_idle(buf + have, need - have);
         }
+        if (dst < need) fill_idle(buf + dst, need - dst);
         return;
     }
 
