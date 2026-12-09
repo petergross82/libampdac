@@ -387,6 +387,8 @@ function installHooks(self) {
         var i;
         var live = null;
         var hasAmp = false;
+        var usbEarly = currentUsbDac();
+        var wantUsb = usbEarly ? (usbEarly.vid + ':' + usbEarly.pid) : '';
         if (!cards) {
             cards = [];
         }
@@ -398,11 +400,22 @@ function installHooks(self) {
                 hasAmp = true;
                 continue;
             }
-            if (!live && !builtinCard(cards[i])) {
+            if (!playbackUsbCard(cards[i])) {
+                continue;
+            }
+            var uid = cardUsbId(cards[i]);
+            if (wantUsb && uid === wantUsb) {
+                live = cards[i];
+                break;
+            }
+            if (!live) {
                 live = cards[i];
             }
         }
         var remembered = rememberedCard();
+        if (remembered && !keepRemembered(remembered)) {
+            remembered = null;
+        }
         var usb = currentUsbDac();
         if (live) {
             noteLiveDac(this, live);
@@ -569,7 +582,7 @@ function installHooks(self) {
         var seeded = alsa._ampdacOrigGetAlsaCards.call(alsa) || [];
         var si;
         for (si = 0; si < seeded.length; si++) {
-            if (seeded[si] && String(seeded[si].id) !== 'ampdac' && !builtinCard(seeded[si])) {
+            if (playbackUsbCard(seeded[si])) {
                 noteLiveDac(alsa, seeded[si]);
                 break;
             }
@@ -792,6 +805,58 @@ function builtinCard(card) {
     return /bcm2835|hdmi|headphone/i.test(label);
 }
 
+function cardUsbId(card) {
+    if (!card) {
+        return '';
+    }
+    if (card.usbid) {
+        return String(card.usbid).toLowerCase();
+    }
+    var id = String(card.id == null ? '' : card.id);
+    if (!/^[0-9]+$/.test(id)) {
+        return '';
+    }
+    return readText('/proc/asound/card' + id + '/usbid').toLowerCase();
+}
+
+/* Dummy and Loopback stay in aplay while libampdac holds the DAC.
+ * They have no USB id. Treating them as the DAC named the output
+ * "libampdac · Dummy". */
+function playbackUsbCard(card) {
+    if (!card || String(card.id) === 'ampdac' || builtinCard(card)) {
+        return false;
+    }
+    var label = String(card.name || '') + ' ' + String(card.alsacard || '');
+    if (/dummy|loopback/i.test(label)) {
+        return false;
+    }
+    return cardUsbId(card) !== '';
+}
+
+function keepRemembered(card) {
+    if (!card) {
+        return false;
+    }
+    var label = String(card.name || '') + ' ' + String(card.alsacard || '') + ' ' + String(card.id || '');
+    if (/dummy|loopback|bcm2835|hdmi|headphone/i.test(label)) {
+        return false;
+    }
+    var id = String(card.id == null ? '' : card.id);
+    if (!/^[0-9]+$/.test(id)) {
+        return false;
+    }
+    var node = '/proc/asound/card' + id;
+    if (readText(node + '/usbid')) {
+        return true;
+    }
+    try {
+        fs.accessSync(node);
+        return false;
+    } catch (e) {
+        return true;
+    }
+}
+
 function listHasCard(cards, remembered) {
     var i;
     for (i = 0; i < cards.length; i++) {
@@ -884,6 +949,9 @@ function rememberCurrent(alsa) {
     if (builtinCard({id: id, name: name, alsacard: card})) {
         return;
     }
+    if (!playbackUsbCard({id: id, name: name, alsacard: card})) {
+        return;
+    }
     exec('/usr/bin/sudo -n /usr/local/sbin/ampdac-asound remember ' +
         shellArg(id) + ' ' + shellArg(name || '') + ' ' + shellArg(card || ''));
 }
@@ -909,7 +977,6 @@ function rememberedCard() {
 function preferRealCard(alsa) {
     var cards = [];
     var i;
-    var fallback = null;
     try {
         cards = alsa._ampdacOrigGetAlsaCards.call(alsa) || [];
     } catch (e) {
@@ -920,16 +987,12 @@ function preferRealCard(alsa) {
         if (!c || c.id === undefined || c.id === '' || String(c.id) === 'ampdac') {
             continue;
         }
-        var label = String(c.name || '') + ' ' + String(c.id || '') + ' ' + String(c.alsacard || '');
-        if (/bcm2835|hdmi|headphone/i.test(label)) {
-            if (!fallback) {
-                fallback = c;
-            }
+        if (!playbackUsbCard(c)) {
             continue;
         }
         return c;
     }
-    return fallback;
+    return null;
 }
 
 ControllerAmpdac.prototype.onVolumioStart = function () {

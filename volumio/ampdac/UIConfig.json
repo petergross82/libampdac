@@ -5,9 +5,25 @@
       "id": "about",
       "element": "section",
       "label": "Выход на USB ЦАП",
-      "description": "В параметрах воспроизведения два выхода на один ЦАП: карта ядра и «libampdac · имя ЦАПа». Переключение во время музыки коротко прерывает звук и продолжает ту же дорожку. Пока выбран libampdac, громкость на самом ЦАПе. Кнопка Info в списке установленных плагинов показывает ampdac show transport.",
+      "description": "В параметрах воспроизведения два выхода на один ЦАП: карта ядра и «libampdac · имя ЦАПа». Переключение во время музыки коротко прерывает звук и продолжает ту же дорожку. Пока выбран libampdac, громкость на самом ЦАПе.",
       "icon": "fa fa-volume-up",
-      "content": []
+      "content": [
+        {
+          "id": "transport_info",
+          "element": "button",
+          "label": "Info",
+          "doc": "Показывает ЦАП, режим и открытый alternate.",
+          "onClick": {
+            "type": "emit",
+            "message": "callMethod",
+            "data": {
+              "endpoint": "miscellanea/ampdac",
+              "method": "showTransport",
+              "data": ""
+            }
+          }
+        }
+      ]
     }
   ]
 }

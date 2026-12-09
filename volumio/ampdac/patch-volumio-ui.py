@@ -71,10 +71,12 @@ SELECT_NEW = (
 
 ROOTS = (
     pathlib.Path('/volumio/http/www4/scripts'),
+    pathlib.Path('/volumio/http/www3/scripts'),
     pathlib.Path('/volumio/http/www/scripts'),
 )
 INDEXES = (
     pathlib.Path('/volumio/http/www4/index.html'),
+    pathlib.Path('/volumio/http/www3/index.html'),
     pathlib.Path('/volumio/http/www/index.html'),
 )
 
@@ -88,13 +90,36 @@ def bundles():
     return found
 
 
+# A btn-xs control sits in the name column and is easy to miss.
+# The action column already holds Settings and Uninstall at full size.
+INFO_BUTTON = (
+    '<button ng-if="plugin.name===\\\'ampdac\\\'" '
+    'ng-click="pluginManager.ampdacInfo()" type="button" '
+    'class="btn btn-info pull-right">Info</button>'
+)
+SETTINGS_BUTTON = (
+    '<button ng-if="plugin.enabled" '
+    'ng-click="pluginManager.showPluginSettings(plugin)" '
+    'type="button" class="btn btn-info pull-right"'
+)
+TINY_BUTTONS = (
+    ' <button ng-if="plugin.name===\\\'ampdac\\\'" '
+    'ng-click="pluginManager.ampdacInfo()" type="button" '
+    'class="btn btn-info btn-xs">Info</button>',
+    ' <button ng-if="plugin.name===\'ampdac\'" '
+    'ng-click="pluginManager.ampdacInfo()" type="button" '
+    'class="btn btn-info btn-xs">Info</button>',
+)
+
+
 def patch(text):
     changed = False
-    if NAME_BROKEN in text:
-        text = text.replace(NAME_BROKEN, NAME_NEW)
-        changed = True
-    elif 'pluginManager.ampdacInfo()' not in text and NAME_OLD in text:
-        text = text.replace(NAME_OLD, NAME_NEW, 1)
+    for tiny in TINY_BUTTONS:
+        if tiny in text:
+            text = text.replace(tiny, '')
+            changed = True
+    if SETTINGS_BUTTON in text and INFO_BUTTON not in text:
+        text = text.replace(SETTINGS_BUTTON, INFO_BUTTON + SETTINGS_BUTTON, 1)
         changed = True
     if 'method:"showTransport"' not in text and METHOD_OLD in text:
         text = text.replace(METHOD_OLD, METHOD_NEW, 1)
@@ -116,6 +141,13 @@ def patch(text):
 
 def unpatch(text):
     changed = False
+    if INFO_BUTTON in text:
+        text = text.replace(INFO_BUTTON, '', 1)
+        changed = True
+    for tiny in TINY_BUTTONS:
+        if tiny in text:
+            text = text.replace(tiny, '')
+            changed = True
     if NAME_NEW in text:
         text = text.replace(NAME_NEW, NAME_OLD, 1)
         changed = True
@@ -142,7 +174,7 @@ def unpatch(text):
 
 # Bump this when the patched bundle must be fetched again. A browser
 # that already loaded ?ampdac=1 keeps the broken select until the URL changes.
-CACHE_MARK = '?ampdac=2'
+CACHE_MARK = '?ampdac=3'
 CACHE_QUERY = re.compile(r'\?ampdac=\d+')
 
 

@@ -3,7 +3,7 @@
 # The Pi images do not compile. moOde is 64-bit only: that tree has no armhf build.
 set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-version=0.3.21
+version=0.3.22
 debver=${version}-1
 mkdir -p "$root/dist"
 
@@ -46,9 +46,6 @@ build_one() {
 build_volumio() {
     local debarch="$1" binarch="$2"
     local stage out
-    # -2 replaces a -1 that apt will not unpack again. The -1 postinst
-    # died while editing the MPD template on the /volumio mount.
-    local debver="${version}-2"
     stage=$(mktemp -d)
     out="$root/dist/ampdac-volumio_${debver}_${debarch}.deb"
     copy_tree "$root/volumio/ampdac" "$stage/usr/share/ampdac/volumio"

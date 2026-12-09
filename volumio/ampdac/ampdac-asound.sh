@@ -6,6 +6,10 @@ set -eu
 
 CONF=/etc/asound.conf
 FLAG=/var/lib/ampdac.route
+# live-off clears the route flag before Volumio rewrites asound.conf.
+# For a moment the JSON still says ampdac, and the path unit would put
+# the plugin route back over the kernel card. Sound starts, then stops.
+HANDOFF=/var/lib/ampdac.handoff
 VCONF=/data/configuration/audio_interface/alsa_controller/config.json
 LOCK=/run/ampdac-asound.lock
 MODE="${1:-apply}"
@@ -54,7 +58,7 @@ want_route() {
 }
 
 write_route() {
-    local work
+    local work peppy
     work="$(mktemp)"
     cat > "$work" << 'EOF'
 # ampdac-route
@@ -69,6 +73,15 @@ pcm.volumio {
     slave.pcm "ampdac"
 }
 EOF
+    # PeppyMeter reads a second MPD output, device "mpd_peppyalsa".
+    # Volumio's own asound.conf defines that PCM. This route replaces
+    # the whole file, so the meter output has to come along. It is not
+    # on the path to the DAC.
+    peppy=/data/plugins/user_interface/peppy_screensaver/asound/Peppyalsa.postPeppyalsa.5.conf
+    if [ -f "$peppy" ]; then
+        printf '\n' >> "$work"
+        cat "$peppy" >> "$work"
+    fi
     # mktemp is mode 600. Leaving that mode on /etc/asound.conf hides the
     # route from `ampdac show status` and from any player that is not root.
     if [ -f "$CONF" ] && cmp -s "$CONF" "$work"; then
@@ -320,30 +333,36 @@ mpd_alsa_output_id() {
     '
 }
 
-kernel_card_visible() {
-    aplay -l 2>/dev/null | awk '
-        /card / {
-            line = tolower($0)
-            if (line ~ /hdmi/ || line ~ /bcm2835/ || line ~ /headphone/) next
-            found = 1
-        }
-        END { exit found ? 0 : 1 }
-    '
+# HDMI, Headphones and Volumio's Dummy card have no USB id. The DAC is
+# the card whose usbid file is non-empty. Empty while libampdac holds it.
+kernel_usb_card() {
+    local id usbid
+    for id in $(aplay -l 2>/dev/null | awk '/^card / { n = $2; gsub(":", "", n); print n }'); do
+        [ -r "/proc/asound/card${id}/usbid" ] || continue
+        usbid="$(tr -d ' \r\n' < "/proc/asound/card${id}/usbid" || true)"
+        [ -n "$usbid" ] || continue
+        printf '%s\n' "$id"
+        return 0
+    done
+    return 1
 }
 
-# Card number of the USB DAC, once snd-usb-audio has it. Empty while
-# libampdac holds the device.
-kernel_usb_card() {
-    aplay -l 2>/dev/null | awk '
-        /card / {
-            line = tolower($0)
-            if (line ~ /hdmi/ || line ~ /bcm2835/ || line ~ /headphone/) next
-            n = $2
-            gsub(":", "", n)
-            print n
-            exit
-        }
-    '
+# True while a switch to the kernel card is in progress and the JSON
+# has not caught up. The path unit must leave Volumio's asound.conf alone.
+handoff_blocks_route() {
+    [ -f "$HANDOFF" ] || return 1
+    local now mtime
+    now=$(date +%s)
+    mtime=$(stat -c %Y "$HANDOFF" 2>/dev/null || echo 0)
+    if [ $((now - mtime)) -gt 8 ]; then
+        rm -f "$HANDOFF"
+        return 1
+    fi
+    config_is_ampdac
+}
+
+kernel_card_visible() {
+    kernel_usb_card >/dev/null 2>&1
 }
 
 playback_mixer() {
@@ -553,7 +572,11 @@ remember_args() {
     [ -n "$id" ] || return 0
     [ "$id" = "ampdac" ] && return 0
     [ "$card" = "ampdac" ] && return 0
-    printf '%s %s %s\n' "$id" "$name" "$card" | grep -Eiq 'bcm2835|hdmi|headphone' && return 0
+    printf '%s %s %s\n' "$id" "$name" "$card" | grep -Eiq 'bcm2835|hdmi|headphone|dummy|loopback' && return 0
+    case "$id" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    [ -n "$(tr -d ' \r\n' < "/proc/asound/card${id}/usbid" 2>/dev/null || true)" ] || return 0
     mkdir -p /var/lib
     printf '%s\t%s\t%s\n' "$id" "$name" "$card" > "$PREV"
     chmod 644 "$PREV" || true
@@ -593,6 +616,8 @@ case "$MODE" in
         ;;
     live-off)
         rm -f "$FLAG"
+        mkdir -p /var/lib
+        touch "$HANDOFF"
         echo off
         ;;
     remember-volume)
@@ -615,6 +640,7 @@ case "$MODE" in
         # remember-volume already stored the mixer. Reading it again here
         # happens after Volumio has written 0 dB into the same control.
         mkdir -p /var/lib
+        rm -f "$HANDOFF"
         touch "$FLAG"
         if write_route; then
             echo changed
@@ -626,7 +652,9 @@ case "$MODE" in
         reopen_output
         ;;
     on|sync)
-        if want_route || [ "$MODE" = "on" ]; then
+        if [ "$MODE" != "on" ] && handoff_blocks_route; then
+            echo idle
+        elif want_route || [ "$MODE" = "on" ]; then
             apply_route
         elif [ -f "$FLAG" ]; then
             rm -f "$FLAG"
@@ -638,6 +666,11 @@ case "$MODE" in
         fi
         ;;
     apply)
+        if handoff_blocks_route; then
+            echo idle
+            exit 0
+        fi
+        rm -f "$HANDOFF"
         if want_route || [ -f "$FLAG" ]; then
             if [ -f "$VCONF" ] && ! config_is_ampdac; then
                 rm -f "$FLAG"
