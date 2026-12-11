@@ -1,5 +1,7 @@
 # libampdac
 
+[Русский](README.ru.md) · **English**
+
 Userspace USB Audio Class 2 transport for Linux. **ampdacd** opens the DAC
 with libusb and writes isochronous OUT packets. A player never opens the USB
 device. It opens the ALSA device `ampdac`, and that device talks to
