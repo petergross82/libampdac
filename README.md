@@ -23,7 +23,7 @@ The DAC declares that width as `bBitResolution` on each PCM alternate.
 | --- | --- | --- | --- |
 | 32, 24 and 16 | 16 | 24 | 32 |
 | 32 and 16, as on FiiO KA17 | 16 | 32 | 32 |
-| 32 and 24, as on SMSL with Thesycon firmware | 24 | 24 | 32 |
+| 32 and 24, Thesycon firmware (USB vendor ID 152a) | 24 | 24 | 24 |
 | one alternate | that alternate | that alternate | that alternate |
 
 When the chosen slot is wider than the file, the sample stays in the top of
@@ -73,13 +73,20 @@ could see. The clock trace was not.
 | File | Kernel on that DAC | libampdac |
 | --- | --- | --- |
 | 16-bit PCM, FiiO KA17 | 16-bit alternate | 16-bit alternate. Release 0.3.20 opened the 32-bit alternate and put the sample in the top of the slot |
-| 24-bit PCM, SMSL with Thesycon firmware | 32-bit alternate. ALSA has no 24-bit format on that card, so the padding byte is part of the slot | 24-bit alternate, when the DAC advertises one |
+| 24-bit PCM, Thesycon firmware (USB vendor ID 152a) | 32-bit alternate. ALSA has no 24-bit format on that card, so the padding byte is part of the slot | 24-bit alternate, when the DAC advertises one |
 | Same file on moOde, kernel entry | On the kernel path, moOde's MPD configuration resamples to 96 kHz by default. libampdac bypasses that: the file rate reaches the DAC unchanged | (no change; format stays the file width) |
 
 Whether that alternate difference is audible depends on the DAC firmware.
-On SMSL with Thesycon firmware, the 32-bit alternate plays the padding byte
-as audio; the 24-bit alternate does not. On FiiO KA17, which has no 24-bit
-alternate, this difference does not exist.
+On Thesycon firmware the 32-bit alternate plays the low byte as audio; the
+24-bit alternate does not. The device does not have to be one SMSL model.
+These units enumerate with Thesycon's USB vendor ID `152a`. The product
+string is the brand the firmware was given (on the unit we measured it is
+"SMSL"), so the transport matches the vendor ID, not the name and not one
+product ID. Release 0.3.23 does not open that 32-bit alternate for PCM.
+Float has no integer width, and a 32-bit file would open it too; both are
+sent as 24-bit, which keeps the low byte zero. A DAC with any other vendor
+ID is unchanged, including FiiO KA17, which has no 24-bit alternate. DoP
+still uses the 32-bit alternate: the marker lives in that slot.
 
 On moOde, a separate difference applies: the kernel path resamples to 96 kHz
 by default. libampdac does not, so the file rate reaches the DAC unchanged.
@@ -90,7 +97,7 @@ by default. libampdac does not, so the file rate reaches the DAC unchanged.
 | --- | --- | --- |
 | FiiO K7 | UAC2, asynchronous, explicit feedback | PCM up to 384 kHz / 32-bit, DSD up to DSD256. DSD512 and 768 kHz were left out: they were noisy, and the rate check does not accept DSD512 |
 | FiiO KA17 | UAC2, asynchronous, explicit feedback | PCM 44.1–768 kHz. Alternates: 32-bit, 16-bit, native DSD. DoP uses the 32-bit PCM alternate |
-| SMSL with Thesycon firmware (DS20, and the unit 152a:85dd) | UAC2, asynchronous, explicit feedback | 32-bit PCM, 24-bit PCM, native DSD |
+| Thesycon firmware, USB vendor ID 152a (measured: 152a:85dd, product string "SMSL USB AUDIO") | UAC2, asynchronous, explicit feedback | 24-bit PCM, native DSD. The 32-bit PCM alternate is not opened |
 | Texas Instruments PCM2706C | UAC1 | Not opened. An interface whose protocol is not `0x20` is skipped |
 
 ## What it does not do
@@ -116,14 +123,14 @@ second player on top of it.
 
 ## Packages
 
-[v0.3.22](https://github.com/petergross82/libampdac/releases/tag/v0.3.22).
+[v0.3.23](https://github.com/petergross82/libampdac/releases/tag/v0.3.23).
 
 | Package | Where |
 | --- | --- |
-| `ampdac_0.3.22-1_amd64.deb` | Debian amd64. ALSA device `ampdac` |
-| `ampdac-volumio_0.3.22-1_armhf.deb` | Volumio 3, 32-bit Pi |
-| `ampdac-volumio_0.3.22-1_arm64.deb` | Volumio 3, 64-bit Pi |
-| `ampdac-moode_0.3.22-1_arm64.deb` | moOde 10.3.6, 64-bit only |
+| `ampdac_0.3.23-1_amd64.deb` | Debian amd64. ALSA device `ampdac` |
+| `ampdac-volumio_0.3.23-1_armhf.deb` | Volumio 3, 32-bit Pi |
+| `ampdac-volumio_0.3.23-1_arm64.deb` | Volumio 3, 64-bit Pi |
+| `ampdac-moode_0.3.23-1_arm64.deb` | moOde 10.3.6, 64-bit only |
 
 The Volumio package was installed with `dpkg` on a 32-bit Volumio 3 image.
 The moOde package runs the install script that was used on moOde 10.3.6.
@@ -133,7 +140,7 @@ is no 32-bit moOde build.
 ### Debian
 
 ~~~
-sudo apt install ./ampdac_0.3.22-1_amd64.deb
+sudo apt install ./ampdac_0.3.23-1_amd64.deb
 sudo usermod -aG audio "$USER"
 ~~~
 
@@ -169,7 +176,7 @@ Use the armhf package on a 32-bit image and the arm64 package on a 64-bit
 image. Installing restarts Volumio once, so the plugin process loads.
 
 ~~~
-sudo apt install ./ampdac-volumio_0.3.22-1_armhf.deb
+sudo apt install ./ampdac-volumio_0.3.23-1_armhf.deb
 ~~~
 
 Enable **ampdac** under Plugins → Installed plugins if it is off. Playback
@@ -200,7 +207,7 @@ units.
 64-bit only. Tested path: moOde 10.3.6.
 
 ~~~
-sudo dpkg -i ampdac-moode_0.3.22-1_arm64.deb
+sudo dpkg -i ampdac-moode_0.3.23-1_arm64.deb
 ~~~
 
 Configure → Audio → Output device lists the kernel DAC and

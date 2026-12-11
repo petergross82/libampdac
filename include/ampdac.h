@@ -170,6 +170,14 @@ const char *ampdac_status_string(ampdac_status status);
 const char *ampdac_last_error(void);
 
 /**
+ * Receive transport lines: open identity, advertised alternates, the chosen
+ * format, clock and interface results, and every error. The string is valid
+ * only for the duration of the call. It never includes a serial number.
+ * Pass null to stop. The callback must not call back into ampdac.
+ */
+void ampdac_set_log(void (*fn)(const char *line));
+
+/**
  * Enumerate class-compliant UAC2 DACs currently attached.
  * @return number of devices written, or a negative ampdac_status.
  */
@@ -202,6 +210,15 @@ ampdac_status ampdac_session_device(const ampdac_session *session,
 ampdac_session *ampdac_open(uint16_t vid, uint16_t pid);
 
 ampdac_session *ampdac_open_bus_address(uint8_t bus, uint8_t address);
+
+/**
+ * Open a UAC2 DAC from a file descriptor the caller already holds.
+ * Android passes the fd from UsbDeviceConnection.getFileDescriptor().
+ * The descriptor is duplicated; the caller keeps and later closes its own.
+ * vid/pid enumeration is not used: discovery is turned off so libusb does
+ * not walk /dev/bus/usb, which an app cannot read.
+ */
+ampdac_session *ampdac_open_fd(int fd);
 
 ampdac_status ampdac_configure_pcm(ampdac_session *session,
                                    const ampdac_pcm_config *config);

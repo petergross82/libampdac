@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -38,8 +40,71 @@ namespace {
 
 thread_local std::string g_last_error;
 
+using TransportLogFn = void (*)(const char *);
+std::atomic<TransportLogFn> g_log{nullptr};
+
+void trace_line(const char *line) noexcept {
+    if (line == nullptr || line[0] == '\0') return;
+    const TransportLogFn fn = g_log.load(std::memory_order_acquire);
+    if (fn != nullptr) fn(line);
+}
+
 void set_error(const std::string &message) {
     g_last_error = message;
+    trace_line(message.c_str());
+}
+
+void note_open(libusb_device_handle *handle) noexcept {
+    libusb_device_descriptor d{};
+    if (libusb_get_device_descriptor(libusb_get_device(handle), &d) != LIBUSB_SUCCESS) {
+        trace_line("open: no device descriptor");
+        return;
+    }
+    unsigned char vendor[96] = {0};
+    unsigned char product[96] = {0};
+    if (d.iManufacturer != 0) {
+        (void)libusb_get_string_descriptor_ascii(handle, d.iManufacturer, vendor, sizeof vendor);
+    }
+    if (d.iProduct != 0) {
+        (void)libusb_get_string_descriptor_ascii(handle, d.iProduct, product, sizeof product);
+    }
+    for (unsigned char *p = vendor; *p != 0; ++p) {
+        if (*p < 32 || *p == '"') *p = ' ';
+    }
+    for (unsigned char *p = product; *p != 0; ++p) {
+        if (*p < 32 || *p == '"') *p = ' ';
+    }
+    char line[320];
+    std::snprintf(
+            line, sizeof line,
+            "open vid=%04x pid=%04x bcdDevice=%04x bcdUSB=%04x vendor=\"%s\" product=\"%s\"",
+            d.idVendor, d.idProduct, d.bcdDevice, d.bcdUSB, vendor, product);
+    trace_line(line);
+}
+
+void trace_alts(const std::vector<Uac2StreamingEndpointInfo> &candidates) noexcept {
+    const std::size_t n = std::min(candidates.size(), static_cast<std::size_t>(24));
+    for (std::size_t i = 0; i < n; ++i) {
+        const Uac2StreamingEndpointInfo &c = candidates[i];
+        char line[256];
+        std::snprintf(
+                line, sizeof line,
+                "alt iface=%u alt=%u ep=0x%02x ch=%u subslot=%u bits=%u type=%u fmt=0x%08x interval=%u sync=%u usage=%u packet=%u feedback=0x%02x",
+                c.interface_number,
+                c.alt_setting,
+                c.endpoint_address,
+                c.as_general.nr_channels,
+                c.as_general.subslot_size,
+                c.as_general.bit_resolution,
+                c.as_general.format_type,
+                c.as_general.bm_formats,
+                c.endpoint_interval,
+                c.sync_type,
+                c.usage_type,
+                c.effective_bytes_per_uframe,
+                c.feedback_endpoint);
+        trace_line(line);
+    }
 }
 
 constexpr uint32_t kIsoPoolSize = 16;
@@ -370,6 +435,9 @@ struct ampdac_session {
     uint32_t skipped_silence_bytes = 0;
     std::vector<uint8_t> dsd_carry;
     AmpdacKernelClaim kernel{};
+    /* USB idVendor. 0x152a is Thesycon's own vendor ID; the product
+     * string is whatever brand the firmware was built for. */
+    uint16_t vendor_id = 0;
 };
 
 namespace {
@@ -602,6 +670,17 @@ ampdac_status program_usb_stream(
         }
         ctx->resolved_clock_source_id = static_cast<uint8_t>(winning_clock_id);
     }
+    {
+        char line[160];
+        std::snprintf(
+                line, sizeof line,
+                "clock rate=%u id=%u iface=%u alt=%u",
+                usb_clock_hz,
+                ctx->resolved_clock_source_id,
+                session->endpoint.interface_number,
+                session->endpoint.alt_setting);
+        trace_line(line);
+    }
     /* The streaming alt brings KA13 back to 0 dB. Write the level the
      * buttons last chose, before any isochronous transfer. KA17, K7 and
      * the SMSL keep their own knob and are not written. */
@@ -779,6 +858,19 @@ extern "C" int ampdac_list_devices(ampdac_device_info *out, int max_devices) {
     return written;
 }
 
+/* USB-IF vendor ID of Thesycon Systemlösungen. Devices that ship that
+ * firmware enumerate as 152a. The brand in iManufacturer is not the
+ * firmware: this SMSL reports vendor "SMSL". */
+constexpr uint16_t kThesyconVendorId = 0x152a;
+
+void remember_device(ampdac_session *session, libusb_device_handle *handle) noexcept {
+    libusb_device_descriptor d{};
+    if (libusb_get_device_descriptor(libusb_get_device(handle), &d) == LIBUSB_SUCCESS) {
+        session->vendor_id = d.idVendor;
+    }
+    note_open(handle);
+}
+
 static ampdac_session *open_matching(
         bool (*match)(libusb_device *, void *),
         void *user) {
@@ -863,6 +955,7 @@ static ampdac_session *open_matching(
     libusb_free_device_list(list, 1);
 
     session->ctx = ctx;
+    remember_device(session, ctx->device_handle);
 
     std::string kernel_error;
     if (!ampdac_kernel_takeover(ctx->device_handle, &session->kernel, &kernel_error)) {
@@ -910,6 +1003,81 @@ extern "C" ampdac_session *ampdac_open_bus_address(uint8_t bus, uint8_t address)
             &loc);
 }
 
+static_assert(sizeof(ampdac_pcm_config) == 16, "ampdac_pcm_config layout");
+static_assert(offsetof(ampdac_pcm_config, volume) == 12, "ampdac_pcm_config volume");
+static_assert(sizeof(ampdac_stream_stats) == 24, "ampdac_stream_stats layout");
+
+extern "C" ampdac_session *ampdac_open_fd(int fd) {
+    if (fd < 0) {
+        set_error("ampdac_open_fd: invalid descriptor");
+        return nullptr;
+    }
+    const int owned = ::dup(fd);
+    if (owned < 0) {
+        set_error(std::string("dup: ") + std::strerror(errno));
+        return nullptr;
+    }
+
+    /* An app cannot scan usbfs. Discovery has to be off before init. */
+    (void)libusb_set_option(nullptr, LIBUSB_OPTION_NO_DEVICE_DISCOVERY);
+
+    libusb_context *usb = nullptr;
+    const int init_rc = libusb_init(&usb);
+    if (init_rc != LIBUSB_SUCCESS) {
+        ::close(owned);
+        set_error(std::string("libusb_init: ") + libusb_error_name(init_rc));
+        return nullptr;
+    }
+
+    libusb_device_handle *handle = nullptr;
+    const int wrap_rc = libusb_wrap_sys_device(usb, static_cast<intptr_t>(owned), &handle);
+    if (wrap_rc != LIBUSB_SUCCESS || handle == nullptr) {
+        libusb_exit(usb);
+        ::close(owned);
+        set_error(std::string("libusb_wrap_sys_device: ") + libusb_error_name(wrap_rc));
+        return nullptr;
+    }
+
+    if (!is_uac2_device(libusb_get_device(handle))) {
+        libusb_close(handle);
+        libusb_exit(usb);
+        set_error("USB device is not UAC2");
+        return nullptr;
+    }
+
+    auto *session = new (std::nothrow) ampdac_session();
+    auto *ctx = new (std::nothrow) UsbDriverContext();
+    if (session == nullptr || ctx == nullptr) {
+        delete session;
+        delete ctx;
+        libusb_close(handle);
+        libusb_exit(usb);
+        set_error("out of memory");
+        return nullptr;
+    }
+    try {
+        ctx->producer_coordinator = std::make_shared<UsbProducerCoordinator>();
+    } catch (...) {
+        delete ctx;
+        delete session;
+        libusb_close(handle);
+        libusb_exit(usb);
+        set_error("out of memory allocating producer coordinator");
+        return nullptr;
+    }
+    ctx->usb_ctx = usb;
+    ctx->device_handle = handle;
+    ctx->device_fd = owned;
+    session->ctx = ctx;
+    remember_device(session, handle);
+
+    std::string kernel_error;
+    if (!ampdac_kernel_takeover(handle, &session->kernel, &kernel_error) && !kernel_error.empty()) {
+        set_error(kernel_error);
+    }
+    return session;
+}
+
 extern "C" ampdac_status ampdac_configure_pcm(
         ampdac_session *session,
         const ampdac_pcm_config *config) {
@@ -932,6 +1100,7 @@ extern "C" ampdac_status ampdac_configure_pcm(
         set_error("no UAC2 isochronous OUT endpoints");
         return AMPDAC_ERR_UNSUPPORTED;
     }
+    trace_alts(candidates);
 
     // Match the file to the narrowest PCM alt whose declared width can
     // hold it. DoP disguised as PCM at the carrier rates stays on the
@@ -943,6 +1112,16 @@ extern "C" ampdac_status ampdac_configure_pcm(
     uint8_t source_bits = 32;
     if (config->format == AMPDAC_PCM_S16LE) source_bits = 16;
     else if (config->format == AMPDAC_PCM_S24_3LE) source_bits = 24;
+    /* This firmware's 32-bit PCM alternate plays the low byte as audio.
+     * Float has no integer width, so it used to be classified as 32 and
+     * opened that alternate. A real 32-bit file would open it too.
+     * Cap both at 24. Any other vendor ID keeps the 32-bit alternate.
+     * DoP is not capped: a carrier rate with source_bits != 16 still
+     * skips the selection below and opens the 32-bit alternate. */
+    if (session->vendor_id == kThesyconVendorId && source_bits > 24U) {
+        source_bits = 24;
+        trace_line("pcm thesycon vid=152a: 32-bit alternate skipped, width=24");
+    }
     const Uac2StreamingEndpointInfo *selected = nullptr;
     if (!(dop_carrier && source_bits != 16U)) {
         selected = select_pcm_alt(
@@ -997,6 +1176,21 @@ extern "C" ampdac_status ampdac_configure_pcm(
             valid_bits,
     };
     bind_stereo_channel_order(ctx->pcm_wire_format, selected->as_general);
+    {
+        char line[192];
+        std::snprintf(
+                line, sizeof line,
+                "pcm source_bits=%u rate=%u ch=%u iface=%u alt=%u subslot=%u valid=%u swap=%d",
+                source_bits,
+                config->sample_rate_hz,
+                config->channels,
+                selected->interface_number,
+                selected->alt_setting,
+                subslot,
+                valid_bits,
+                ctx->pcm_wire_format.swap_channels ? 1 : 0);
+        trace_line(line);
+    }
     if (!ctx->pcm_wire_format.is_valid()) {
         set_error("negotiated PCM wire format is invalid");
         return AMPDAC_ERR_FORMAT;
@@ -1211,6 +1405,7 @@ extern "C" ampdac_status ampdac_start(ampdac_session *session) {
     uac2_volume_service_arm_session_hid(session->ctx->device_handle);
     (void)session->ctx->playback_state.transition_to(UsbPlaybackState::Priming);
     session->started = true;
+    trace_line("stream started");
     return AMPDAC_OK;
 }
 
@@ -1729,8 +1924,13 @@ extern "C" void ampdac_set_volume(ampdac_session *session, float volume) {
     session->volume.store(volume, std::memory_order_relaxed);
 }
 
+extern "C" void ampdac_set_log(void (*fn)(const char *)) {
+    g_log.store(fn, std::memory_order_release);
+}
+
 extern "C" void ampdac_close(ampdac_session *session) {
     if (session == nullptr) return;
+    trace_line("close: interface released");
     AmpdacKernelClaim kernel = session->kernel;
     if (session->ctx != nullptr) {
         session->ctx->dsd_manager.reset();
