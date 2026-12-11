@@ -120,6 +120,7 @@ FiiO KA17, у которого нет 24-битного alternate. DoP по-пр
 | Пакет | Куда |
 | --- | --- |
 | `ampdac_0.3.23-1_amd64.deb` | Debian amd64. ALSA-устройство `ampdac` |
+| `ampdac-0.3.23-1.x86_64.rpm` | Fedora, RHEL 9, openSUSE. ALSA-устройство `ampdac`. Нужен glibc 2.34 или новее |
 | `ampdac-volumio_0.3.23-1_armhf.deb` | Volumio 3, 32-битный Pi |
 | `ampdac-volumio_0.3.23-1_arm64.deb` | Volumio 3, 64-битный Pi |
 | `ampdac-moode_0.3.23-1_arm64.deb` | moOde 10.3.6, только 64 бита |
@@ -161,6 +162,19 @@ audio_output {
 ~~~
 sudo dpkg -r ampdac
 ~~~
+
+### Fedora, RHEL, openSUSE
+
+~~~
+sudo dnf install ./ampdac-0.3.23-1.x86_64.rpm
+sudo usermod -aG audio "$USER"
+~~~
+
+На openSUSE команда установки — `sudo zypper install ./ampdac-0.3.23-1.x86_64.rpm`.
+Войдите в систему ещё раз, чтобы группа `audio` применилась. Пакет включает
+`ampdac.socket`. Демон, устройство ALSA и настройка плеера те же, что на Debian.
+
+Удаление: `sudo dnf remove ampdac` или `sudo zypper remove ampdac`.
 
 ### Volumio 3
 
@@ -253,6 +267,7 @@ make
 `build/libasound_module_pcm_ampdac.so`.
 `./build/ipc_smoke ./build/ampdacd` проверяет сокет без ЦАП.
 `scripts/build-deb.sh` пересобирает пакет Debian.
+`scripts/build-rpm.sh` пересобирает rpm. Ему нужен `rpmbuild`.
 `scripts/build-player-debs.sh` упаковывает пакеты Volumio и moOde из
 `volumio/ampdac/bin` и `moode/ampdac/bin`. Кросс-компиляцию он не делает.
 `scripts/build-volumio-plugin.sh` — кросс-сборка. Ей нужны набор Zig и исходники libusb.

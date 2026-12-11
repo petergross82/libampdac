@@ -130,6 +130,7 @@ second player on top of it.
 | Package | Where |
 | --- | --- |
 | `ampdac_0.3.23-1_amd64.deb` | Debian amd64. ALSA device `ampdac` |
+| `ampdac-0.3.23-1.x86_64.rpm` | Fedora, RHEL 9, openSUSE. ALSA device `ampdac`. Needs glibc 2.34 or newer |
 | `ampdac-volumio_0.3.23-1_armhf.deb` | Volumio 3, 32-bit Pi |
 | `ampdac-volumio_0.3.23-1_arm64.deb` | Volumio 3, 64-bit Pi |
 | `ampdac-moode_0.3.23-1_arm64.deb` | moOde 10.3.6, 64-bit only |
@@ -171,6 +172,19 @@ Remove it with:
 ~~~
 sudo dpkg -r ampdac
 ~~~
+
+### Fedora, RHEL, openSUSE
+
+~~~
+sudo dnf install ./ampdac-0.3.23-1.x86_64.rpm
+sudo usermod -aG audio "$USER"
+~~~
+
+On openSUSE the install command is `sudo zypper install ./ampdac-0.3.23-1.x86_64.rpm`.
+Log in again so the `audio` group applies. The package enables `ampdac.socket`.
+The daemon, the ALSA device and the player setup are the same as on Debian.
+
+Remove it with `sudo dnf remove ampdac` or `sudo zypper remove ampdac`.
 
 ### Volumio 3
 
@@ -265,6 +279,7 @@ Artifacts: `build/libampdac.so`, `build/ampdacd`, `build/ampdac-cli`,
 `build/libasound_module_pcm_ampdac.so`.
 `./build/ipc_smoke ./build/ampdacd` checks the socket without a DAC.
 `scripts/build-deb.sh` rebuilds the Debian package.
+`scripts/build-rpm.sh` rebuilds the rpm. It needs `rpmbuild`.
 `scripts/build-player-debs.sh` packs the Volumio and moOde packages from
 `volumio/ampdac/bin` and `moode/ampdac/bin`. It does not cross-compile.
 `scripts/build-volumio-plugin.sh` is the cross build. It needs a Zig

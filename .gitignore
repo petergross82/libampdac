@@ -1,4 +1,5 @@
 build/
+build-rpm/
 *.o
 *.so
 .idea/

@@ -18,6 +18,11 @@
 #include <time.h>
 #include <unistd.h>
 
+/* alsa-lib 1.2.15 turns SNDERR into snd_lib_log. That symbol is not in the
+ * alsa-lib shipped with current Fedora and RHEL. The old function pointer is. */
+#undef SNDERR
+#define SNDERR(...) snd_lib_error(__FILE__, __LINE__, __func__, 0, __VA_ARGS__)
+
 struct ampdac_pcm {
     snd_pcm_ioplug_t io;
     ampdac_client *client;
