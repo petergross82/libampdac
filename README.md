@@ -123,11 +123,12 @@ second player on top of it.
 
 ## Packages
 
-[v0.3.23](https://github.com/petergross82/libampdac/releases/tag/v0.3.23).
+Desktop: [v0.3.24](https://github.com/petergross82/libampdac/releases/tag/v0.3.24).
+Volumio and moOde: [v0.3.23](https://github.com/petergross82/libampdac/releases/tag/v0.3.23).
 
 | Package | Where |
 | --- | --- |
-| `ampdac_0.3.23-1_amd64.deb` | Debian amd64. ALSA device `ampdac` |
+| `ampdac_0.3.24-1_amd64.deb` | Debian, Ubuntu, Linux Mint, Astra 1.8 (amd64) |
 | `ampdac-volumio_0.3.23-1_armhf.deb` | Volumio 3, 32-bit Pi |
 | `ampdac-volumio_0.3.23-1_arm64.deb` | Volumio 3, 64-bit Pi |
 | `ampdac-moode_0.3.23-1_arm64.deb` | moOde 10.3.6, 64-bit only |
@@ -137,12 +138,16 @@ The moOde package runs the install script that was used on moOde 10.3.6.
 Both images are Raspberry Pi OS. The moOde image we used is 64-bit; there
 is no 32-bit moOde build.
 
-### Debian
+### Desktop
 
 ~~~
-sudo apt install ./ampdac_0.3.23-1_amd64.deb
+sudo apt install ./ampdac_0.3.24-1_amd64.deb
 sudo usermod -aG audio "$USER"
 ~~~
+
+The package needs glibc 2.34 and libasound 1.0.18, under either name
+`libasound2` or `libasound2t64`. That covers Debian 12 and 13, Ubuntu 22.04
+and 24.04, Linux Mint 21 and 22, and Astra 1.8.
 
 Log in again so the `audio` group applies. The package enables
 `ampdac.socket`. The daemon starts when something connects. `aplay -L`

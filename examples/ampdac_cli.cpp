@@ -1,4 +1,5 @@
 #include "ampdac.h"
+#include "glibc_baseline.h"
 
 #include <atomic>
 #include <chrono>

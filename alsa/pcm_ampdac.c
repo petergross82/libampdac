@@ -10,6 +10,14 @@
 #include <alsa/asoundlib.h>
 #include <alsa/pcm_external.h>
 
+/* alsa-lib 1.2.15 turns SNDERR into snd_lib_log@ALSA_1.2.15. Debian 13 and
+ * Ubuntu 24.04 ship an older libasound. snd_lib_error is the previous
+ * logger and has been ALSA_0.9 since 1.0.16. */
+#ifdef SNDERR
+#undef SNDERR
+#endif
+#define SNDERR(...) snd_lib_error(__FILE__, __LINE__, __func__, 0, __VA_ARGS__)
+
 #include <errno.h>
 #include <poll.h>
 #include <stdlib.h>

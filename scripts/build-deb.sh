@@ -2,7 +2,7 @@
 # Build dist/ampdac_<version>_amd64.deb from the desktop Makefile artifacts.
 set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-version=0.3.23
+version=0.3.24
 debver=${version}-1
 arch=amd64
 stage=$(mktemp -d)
@@ -72,6 +72,9 @@ if [ -z "$shlibs" ]; then
     echo "dpkg-shlibdeps produced no Depends line" >&2
     exit 1
 fi
+# libasound2t64 Provides libasound2. Debian 12, Ubuntu 22.04, and Astra 1.8
+# still ship that name. The SONAME is libasound.so.2 either way.
+shlibs=${shlibs//libasound2t64 (/libasound2 (}
 
 size=$(du -sk "$stage" | awk '{print $1}')
 cat > "$stage/DEBIAN/control" << EOF

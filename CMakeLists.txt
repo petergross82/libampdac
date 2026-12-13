@@ -61,7 +61,10 @@ endif()
 
 add_executable(ampdac-cli examples/ampdac_cli.cpp)
 target_link_libraries(ampdac-cli PRIVATE ampdac)
-target_include_directories(ampdac-cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(ampdac-cli PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/compat)
+target_compile_definitions(ampdac-cli PRIVATE _GNU_SOURCE)
 
 add_library(ampdac_client SHARED src/ampdac_client.c)
 target_include_directories(ampdac_client PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -70,7 +73,10 @@ target_compile_options(ampdac_client PRIVATE -Wall -Wextra)
 
 add_executable(ampdacd src/ampdacd.cpp)
 target_link_libraries(ampdacd PRIVATE ampdac pthread)
-target_include_directories(ampdacd PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(ampdacd PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/compat)
+target_compile_definitions(ampdacd PRIVATE _GNU_SOURCE)
 
 add_executable(ipc_smoke tests/ipc_smoke.c)
 target_link_libraries(ipc_smoke PRIVATE ampdac_client)

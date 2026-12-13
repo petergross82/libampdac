@@ -349,8 +349,10 @@ void DecoderToRingBridge::set_volume(float volume) noexcept
 
     // Log the raw UI position alongside the resolved gain for easier debugging.
     // dB equivalent = 20·log10(gain) = 40·log10(position).
+    // The double logarithm stays at GLIBC_2.2.5. glibc 2.43 reversioned
+    // log10f, and Debian 13 / Ubuntu 24.04 do not have that symbol.
     const float gain_db = (gain > 0.0f)
-        ? (20.0f * std::log10(gain))
+        ? static_cast<float>(20.0 * std::log10(static_cast<double>(gain)))
         : -std::numeric_limits<float>::infinity();
     DRBLOGD("set_volume: ui=%.3f  quadratic_gain=%.6f  gain_db=%.1f dB",
             clamped, gain, gain_db);
