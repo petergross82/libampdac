@@ -123,7 +123,7 @@ second player on top of it.
 
 ## Packages
 
-Desktop package: [ampdac_0.3.24-1_amd64.deb](https://github.com/petergross82/libampdac/raw/cursor/ampdacd-alsa-device/dist/ampdac_0.3.24-1_amd64.deb).
+Desktop: [v0.3.24](https://github.com/petergross82/libampdac/releases/tag/v0.3.24).
 Volumio and moOde: [v0.3.23](https://github.com/petergross82/libampdac/releases/tag/v0.3.23).
 
 | Package | Where |
