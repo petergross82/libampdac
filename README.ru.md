@@ -80,11 +80,16 @@ alt: interface 1, alt 2, 16 valid bits, 2-byte slot
 обязано быть одной моделью SMSL. Такие ЦАП определяются с USB vendor ID Thesycon
 `152a`. Строка продукта — это марка, которую прошивке задали (на измеренном
 экземпляре это «SMSL»), поэтому транспорт сравнивает vendor ID, а не имя и не один
-product ID. Релиз 0.3.23 не открывает этот 32-битный alternate для PCM. У float нет
+product ID. Релиз 0.3.24 не открывает этот 32-битный alternate для PCM. У float нет
 целой ширины, и 32-битный файл открыл бы его тоже; оба уходят как 24 бита, и
 младший байт остаётся нулём. ЦАП с любым другим vendor ID не меняется, включая
 FiiO KA17, у которого нет 24-битного alternate. DoP по-прежнему использует
 32-битный alternate: маркер лежит в этом слоте.
+
+Релиз 0.3.24 возвращает ручку FiiO KA17 до первых отсчётов. Потоковый
+alternate включается на 0 дБ, поэтому первое эксклюзивное открытие процесса
+было громче следующего. Если устройство по-прежнему сообщает полную шкалу,
+уровень становится −21 дБ. K7 и прошивка Thesycon не записываются.
 
 На moOde есть отдельная разница: путь ядра по умолчанию передискретизирует в
 96 кГц. libampdac этого не делает, и на ЦАП приходит частота файла.
@@ -115,15 +120,15 @@ FiiO KA17, у которого нет 24-битного alternate. DoP по-пр
 
 ## Пакеты
 
-[v0.3.23](https://github.com/petergross82/libampdac/releases/tag/v0.3.23).
+[v0.3.24](https://github.com/petergross82/libampdac/releases/tag/v0.3.24).
 
 | Пакет | Куда |
 | --- | --- |
-| `ampdac_0.3.23-1_amd64.deb` | Debian amd64. ALSA-устройство `ampdac` |
-| `ampdac-0.3.23-1.x86_64.rpm` | Fedora, RHEL 9, openSUSE. ALSA-устройство `ampdac`. Нужен glibc 2.34 или новее |
-| `ampdac-volumio_0.3.23-1_armhf.deb` | Volumio 3, 32-битный Pi |
-| `ampdac-volumio_0.3.23-1_arm64.deb` | Volumio 3, 64-битный Pi |
-| `ampdac-moode_0.3.23-1_arm64.deb` | moOde 10.3.6, только 64 бита |
+| `ampdac_0.3.24-1_amd64.deb` | Debian amd64. ALSA-устройство `ampdac` |
+| `ampdac-0.3.24-1.x86_64.rpm` | Fedora, RHEL 9, openSUSE. ALSA-устройство `ampdac`. Нужен glibc 2.34 или новее |
+| `ampdac-volumio_0.3.24-1_armhf.deb` | Volumio 3, 32-битный Pi |
+| `ampdac-volumio_0.3.24-1_arm64.deb` | Volumio 3, 64-битный Pi |
+| `ampdac-moode_0.3.24-1_arm64.deb` | moOde 10.3.6, только 64 бита |
 
 Пакет Volumio ставился через `dpkg` на 32-битный образ Volumio 3. Пакет moOde
 запускает тот установочный сценарий, который использовался на moOde 10.3.6. Оба
@@ -133,7 +138,7 @@ FiiO KA17, у которого нет 24-битного alternate. DoP по-пр
 ### Debian
 
 ~~~
-sudo apt install ./ampdac_0.3.23-1_amd64.deb
+sudo apt install ./ampdac_0.3.24-1_amd64.deb
 sudo usermod -aG audio "$USER"
 ~~~
 
@@ -166,11 +171,11 @@ sudo dpkg -r ampdac
 ### Fedora, RHEL, openSUSE
 
 ~~~
-sudo dnf install ./ampdac-0.3.23-1.x86_64.rpm
+sudo dnf install ./ampdac-0.3.24-1.x86_64.rpm
 sudo usermod -aG audio "$USER"
 ~~~
 
-На openSUSE команда установки — `sudo zypper install ./ampdac-0.3.23-1.x86_64.rpm`.
+На openSUSE команда установки — `sudo zypper install ./ampdac-0.3.24-1.x86_64.rpm`.
 Войдите в систему ещё раз, чтобы группа `audio` применилась. Пакет включает
 `ampdac.socket`. Демон, устройство ALSA и настройка плеера те же, что на Debian.
 
@@ -182,7 +187,7 @@ sudo usermod -aG audio "$USER"
 перезапускает Volumio, чтобы процесс плагина подхватился.
 
 ~~~
-sudo apt install ./ampdac-volumio_0.3.23-1_armhf.deb
+sudo apt install ./ampdac-volumio_0.3.24-1_armhf.deb
 ~~~
 
 Если **ampdac** выключен, включите его в Plugins → Installed plugins. В Playback
@@ -211,7 +216,7 @@ sudo dpkg -r ampdac-volumio
 Только 64 бита. Проверенный путь: moOde 10.3.6.
 
 ~~~
-sudo dpkg -i ampdac-moode_0.3.23-1_arm64.deb
+sudo dpkg -i ampdac-moode_0.3.24-1_arm64.deb
 ~~~
 
 В Configure → Audio → Output device есть ЦАП ядра и **libampdac ·** имя ЦАП. Смена

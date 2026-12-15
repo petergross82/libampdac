@@ -20,7 +20,6 @@ set(ANDROID_NATIVE ${CMAKE_CURRENT_SOURCE_DIR}/native)
 
 add_library(ampdac SHARED
     src/ampdac.cpp
-    src/ampdac_android_log.cpp
     src/ampdac_kernel.cpp
     ${ANDROID_NATIVE}/usb_session_transport.cpp
     ${ANDROID_NATIVE}/usb_teardown.cpp
@@ -45,7 +44,6 @@ target_include_directories(ampdac
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/compat
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party
         ${ANDROID_NATIVE}
 )
@@ -54,9 +52,19 @@ target_compile_definitions(ampdac PRIVATE _GNU_SOURCE)
 target_compile_options(ampdac PRIVATE -Wall -Wextra -Werror=return-type -Wno-unused-parameter)
 
 if(LIBUSB_FOUND)
-    target_link_libraries(ampdac PRIVATE PkgConfig::LIBUSB pthread)
+    target_link_libraries(ampdac PRIVATE PkgConfig::LIBUSB)
 else()
-    target_link_libraries(ampdac PRIVATE ${LIBUSB_SO} pthread)
+    target_link_libraries(ampdac PRIVATE ${LIBUSB_SO})
+endif()
+if(ANDROID)
+    # Use the NDK's real JNI and log headers; only the libusb alias is needed.
+    configure_file(compat/libusb/libusb.h android-include/libusb/libusb.h COPYONLY)
+    target_include_directories(ampdac PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/android-include)
+    target_link_libraries(ampdac PRIVATE log)
+else()
+    target_sources(ampdac PRIVATE src/ampdac_android_log.cpp)
+    target_include_directories(ampdac PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/compat)
+    target_link_libraries(ampdac PRIVATE pthread)
 endif()
 
 add_executable(ampdac-cli examples/ampdac_cli.cpp)

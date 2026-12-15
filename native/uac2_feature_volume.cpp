@@ -2100,6 +2100,77 @@ void uac2_volume_service_lock_full(libusb_device_handle *handle) {
              wrote ? "ok" : "failed");
 }
 
+void uac2_volume_service_cap_full_scale() {
+    VolumeService *service = g_service;
+    if (service == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(service->mu);
+    if (!service->have_memory || service->feature.current < 0) {
+        return;
+    }
+    int level = load_published_level(g_ka13_level.load(std::memory_order_relaxed));
+    if (level >= 0) {
+        level = -21 * 256;
+    }
+    if (level > service->feature.maximum) {
+        level = service->feature.maximum;
+    }
+    if (level < service->feature.minimum) {
+        level = service->feature.minimum;
+    }
+    service->feature.current = static_cast<int16_t>(level);
+    vol_note("volume full-scale capped to %d (%+.2f dB)",
+             level, static_cast<double>(level) / 256.0);
+}
+
+int uac2_volume_service_level() {
+    VolumeService *service = g_service;
+    if (service == nullptr) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(service->mu);
+    if (!service->have_memory) {
+        return 0;
+    }
+    return service->feature.current;
+}
+
+int uac2_volume_service_reread(libusb_device_handle *handle) {
+    VolumeService *service = g_service;
+    if (service == nullptr || handle == nullptr) {
+        return 0;
+    }
+    FeatureVolume feature;
+    {
+        std::lock_guard<std::mutex> lock(service->mu);
+        if (!service->have_memory) {
+            return 0;
+        }
+        feature = service->feature;
+    }
+    int16_t got = 0;
+    bool ok = false;
+    for (int i = 0; i < feature.channel_count; ++i) {
+        if (get_s16(handle, feature.ac_interface, feature.unit_id, kCsVolume,
+                    feature.channels[i], &got)) {
+            ok = true;
+            break;
+        }
+    }
+    if (!ok) {
+        return uac2_volume_service_level();
+    }
+    {
+        std::lock_guard<std::mutex> lock(service->mu);
+        service->feature.current = got;
+    }
+    vol_note("volume reread %d (%+.2f dB)",
+             static_cast<int>(got),
+             static_cast<double>(got) / 256.0);
+    return got;
+}
+
 void uac2_volume_service_restore(libusb_device_handle *handle) {
     VolumeService *service = g_service;
     if (service == nullptr || handle == nullptr) {

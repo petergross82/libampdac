@@ -532,6 +532,79 @@ ampdac_status program_usb_stream(
     if (early_ac >= 0) {
         if (libusb_claim_interface(ctx->device_handle, early_ac) == LIBUSB_SUCCESS) {
             ctx->ctrl_interface_number = early_ac;
+            /* Read the knob before any alt change. The streaming alt on
+             * KA17 comes back at 0 dB, and the first samples would otherwise
+             * play at full scale. */
+            uac2_volume_service_remember(ctx->device_handle, early_ac);
+        }
+    }
+    /* KA17's first claim reports 0 dB. The knob appears in the feature
+     * unit only after a stream has been parked, which is why the next
+     * app launch is already quiet. Do that park before any audio. */
+    bool ka17 = false;
+    {
+        libusb_device_descriptor volume_id{};
+        if (libusb_get_device_descriptor(libusb_get_device(ctx->device_handle),
+                                         &volume_id) == LIBUSB_SUCCESS &&
+            volume_id.idVendor == 0x2972U &&
+            volume_id.idProduct == 0x0093U) {
+            ka17 = true;
+        }
+    }
+    if (ka17) {
+        const int first = uac2_volume_service_level();
+        char line[96];
+        std::snprintf(line, sizeof line, "volume: KA17 read %+.2f dB",
+                      static_cast<double>(first) / 256.0);
+        trace_line(line);
+        if (first >= 0 && ctx->claimed_interface_number >= 0) {
+            trace_line("volume: KA17 full scale, publishing the knob before audio");
+            (void)uac2_apply_alt_setting(
+                    ctx->device_handle,
+                    ctx->claimed_interface_number,
+                    session->endpoint.alt_setting,
+                    session->endpoint.endpoint_address,
+                    true);
+            usleep(40000);
+            (void)uac2_apply_alt_setting(
+                    ctx->device_handle,
+                    ctx->claimed_interface_number,
+                    0,
+                    0,
+                    false);
+            for (int i = 0; i < 6 && uac2_volume_service_level() >= 0; ++i) {
+                usleep(50000);
+                (void)uac2_volume_service_reread(ctx->device_handle);
+            }
+            if (uac2_volume_service_level() >= 0) {
+                uac2_release_interface(ctx->device_handle, ctx->claimed_interface_number);
+                if (ctx->ctrl_interface_number >= 0) {
+                    (void)libusb_release_interface(
+                            ctx->device_handle, ctx->ctrl_interface_number);
+                    ctx->ctrl_interface_number = -1;
+                }
+                usleep(200000);
+                (void)ampdac_kernel_takeover(
+                        ctx->device_handle, &session->kernel, &retry_error);
+                const UsbInterfaceClaimResult again =
+                        uac2_claim_interface_only(ctx->device_handle, session->endpoint);
+                if (!again.success) {
+                    set_error("KA17 reclaim after knob publish failed");
+                    return AMPDAC_ERR_IO;
+                }
+                ctx->claimed_interface_number = again.claimed_interface_number;
+                int ac = -1;
+                (void)uac2_find_clock_source_id(ctx->device_handle, &ac);
+                if (ac >= 0 &&
+                    libusb_claim_interface(ctx->device_handle, ac) == LIBUSB_SUCCESS) {
+                    ctx->ctrl_interface_number = ac;
+                    uac2_volume_service_remember(ctx->device_handle, ac);
+                }
+            }
+            const int knob = uac2_volume_service_level();
+            std::snprintf(line, sizeof line, "volume: KA17 knob %+.2f dB",
+                          static_cast<double>(knob) / 256.0);
+            trace_line(line);
         }
     }
     /* KA13 volume is a host feature-unit write. It is applied once the
@@ -681,9 +754,8 @@ ampdac_status program_usb_stream(
                 session->endpoint.alt_setting);
         trace_line(line);
     }
-    /* The streaming alt brings KA13 back to 0 dB. Write the level the
-     * buttons last chose, before any isochronous transfer. KA17, K7 and
-     * the SMSL keep their own knob and are not written. */
+    /* The streaming alt brings KA13 and KA17 back to 0 dB. Write the level
+     * back before any isochronous transfer. K7 and the SMSL keep their knob. */
     {
         libusb_device_descriptor volume_desc{};
         if (libusb_get_device_descriptor(libusb_get_device(ctx->device_handle),
@@ -691,6 +763,14 @@ ampdac_status program_usb_stream(
             volume_desc.idVendor == 0x2972U &&
             volume_desc.idProduct == 0x0062U) {
             uac2_volume_service_lock_full(ctx->device_handle);
+        } else if (ka17) {
+            uac2_volume_service_cap_full_scale();
+            const int level = uac2_volume_service_level();
+            char line[96];
+            std::snprintf(line, sizeof line, "volume: KA17 write %+.2f dB",
+                          static_cast<double>(level) / 256.0);
+            trace_line(line);
+            uac2_volume_service_restore(ctx->device_handle);
         }
     }
     if (settle_pll) {
@@ -746,7 +826,7 @@ int push_wire_with_prefill(
         UsbPlaybackState live_state) {
     const auto deadline = std::chrono::steady_clock::now() +
             std::chrono::milliseconds(kWriteTimeoutMs);
-    const std::size_t prefill_goal =
+    std::size_t prefill_goal =
             playback_prefill_bytes(session->ctx->pcm_wire_format);
     std::size_t chunk_offset = 0;
     while (chunk_offset < wire_bytes) {

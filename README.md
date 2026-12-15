@@ -84,11 +84,16 @@ On Thesycon firmware the 32-bit alternate plays the low byte as audio; the
 These units enumerate with Thesycon's USB vendor ID `152a`. The product
 string is the brand the firmware was given (on the unit we measured it is
 "SMSL"), so the transport matches the vendor ID, not the name and not one
-product ID. Release 0.3.23 does not open that 32-bit alternate for PCM.
+product ID. Release 0.3.24 does not open that 32-bit alternate for PCM.
 Float has no integer width, and a 32-bit file would open it too; both are
 sent as 24-bit, which keeps the low byte zero. A DAC with any other vendor
 ID is unchanged, including FiiO KA17, which has no 24-bit alternate. DoP
 still uses the 32-bit alternate: the marker lives in that slot.
+
+Release 0.3.24 writes the FiiO KA17 knob back before the first samples.
+The streaming alternate comes back at 0 dB, so the first exclusive open of
+a process was louder than the next one. If the unit still reports full
+scale, the level is −21 dB. K7 and Thesycon firmware are not written.
 
 On moOde, a separate difference applies: the kernel path resamples to 96 kHz
 by default. libampdac does not, so the file rate reaches the DAC unchanged.
@@ -125,15 +130,15 @@ second player on top of it.
 
 ## Packages
 
-[v0.3.23](https://github.com/petergross82/libampdac/releases/tag/v0.3.23).
+[v0.3.24](https://github.com/petergross82/libampdac/releases/tag/v0.3.24).
 
 | Package | Where |
 | --- | --- |
-| `ampdac_0.3.23-1_amd64.deb` | Debian amd64. ALSA device `ampdac` |
-| `ampdac-0.3.23-1.x86_64.rpm` | Fedora, RHEL 9, openSUSE. ALSA device `ampdac`. Needs glibc 2.34 or newer |
-| `ampdac-volumio_0.3.23-1_armhf.deb` | Volumio 3, 32-bit Pi |
-| `ampdac-volumio_0.3.23-1_arm64.deb` | Volumio 3, 64-bit Pi |
-| `ampdac-moode_0.3.23-1_arm64.deb` | moOde 10.3.6, 64-bit only |
+| `ampdac_0.3.24-1_amd64.deb` | Debian amd64. ALSA device `ampdac` |
+| `ampdac-0.3.24-1.x86_64.rpm` | Fedora, RHEL 9, openSUSE. ALSA device `ampdac`. Needs glibc 2.34 or newer |
+| `ampdac-volumio_0.3.24-1_armhf.deb` | Volumio 3, 32-bit Pi |
+| `ampdac-volumio_0.3.24-1_arm64.deb` | Volumio 3, 64-bit Pi |
+| `ampdac-moode_0.3.24-1_arm64.deb` | moOde 10.3.6, 64-bit only |
 
 The Volumio package was installed with `dpkg` on a 32-bit Volumio 3 image.
 The moOde package runs the install script that was used on moOde 10.3.6.
@@ -143,7 +148,7 @@ is no 32-bit moOde build.
 ### Debian
 
 ~~~
-sudo apt install ./ampdac_0.3.23-1_amd64.deb
+sudo apt install ./ampdac_0.3.24-1_amd64.deb
 sudo usermod -aG audio "$USER"
 ~~~
 
@@ -176,11 +181,11 @@ sudo dpkg -r ampdac
 ### Fedora, RHEL, openSUSE
 
 ~~~
-sudo dnf install ./ampdac-0.3.23-1.x86_64.rpm
+sudo dnf install ./ampdac-0.3.24-1.x86_64.rpm
 sudo usermod -aG audio "$USER"
 ~~~
 
-On openSUSE the install command is `sudo zypper install ./ampdac-0.3.23-1.x86_64.rpm`.
+On openSUSE the install command is `sudo zypper install ./ampdac-0.3.24-1.x86_64.rpm`.
 Log in again so the `audio` group applies. The package enables `ampdac.socket`.
 The daemon, the ALSA device and the player setup are the same as on Debian.
 
@@ -192,7 +197,7 @@ Use the armhf package on a 32-bit image and the arm64 package on a 64-bit
 image. Installing restarts Volumio once, so the plugin process loads.
 
 ~~~
-sudo apt install ./ampdac-volumio_0.3.23-1_armhf.deb
+sudo apt install ./ampdac-volumio_0.3.24-1_armhf.deb
 ~~~
 
 Enable **ampdac** under Plugins → Installed plugins if it is off. Playback
@@ -223,7 +228,7 @@ units.
 64-bit only. Tested path: moOde 10.3.6.
 
 ~~~
-sudo dpkg -i ampdac-moode_0.3.23-1_arm64.deb
+sudo dpkg -i ampdac-moode_0.3.24-1_arm64.deb
 ~~~
 
 Configure → Audio → Output device lists the kernel DAC and

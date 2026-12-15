@@ -68,6 +68,19 @@ void uac2_volume_service_remember(struct libusb_device_handle *handle,
 /** Write the level captured by uac2_volume_service_remember. */
 void uac2_volume_service_restore(struct libusb_device_handle *handle);
 
+/** Remembered feature-unit level in 1/256 dB, or 0 when nothing was read. */
+int uac2_volume_service_level(void);
+
+/** Read the feature unit again and keep the new value. Same units as level(). */
+int uac2_volume_service_reread(struct libusb_device_handle *handle);
+
+/**
+ * A streaming alt on some FiiO units comes up at 0 dB. If the level saved
+ * before that change is full scale, replace it with the last chosen level
+ * (or -21 dB) so the first samples are not at maximum.
+ */
+void uac2_volume_service_cap_full_scale(void);
+
 /**
  * KA13 volume is the host's. Write the level the buttons last selected
  * (starting at -21 dB, not 0 dB). Other DACs are not passed here.
