@@ -58,7 +58,7 @@ $(BUILD)/libampdac.so: $(OBJS)
 	$(CXX) -shared -o $@ $^ $(LIBUSB_SO) -lpthread
 
 $(BUILD)/ampdac-cli: examples/ampdac_cli.cpp $(BUILD)/libampdac.so
-	$(CXX) $(CXXFLAGS) -Iinclude -o $@ examples/ampdac_cli.cpp -L$(BUILD) -lampdac -Wl,-rpath,'$$ORIGIN'
+	$(CXX) $(CXXFLAGS) -Iinclude -Icompat -o $@ examples/ampdac_cli.cpp -L$(BUILD) -lampdac -Wl,-rpath,'$$ORIGIN'
 
 $(BUILD)/ampdac_client.o: src/ampdac_client.c $(HDRS) | $(BUILD)
 	$(CC) -std=c11 -fPIC -O2 -Wall -Wextra -D_GNU_SOURCE -Iinclude -c $< -o $@
@@ -67,7 +67,7 @@ $(BUILD)/libampdac_client.so: $(BUILD)/ampdac_client.o
 	$(CC) -shared -o $@ $^
 
 $(BUILD)/ampdacd: src/ampdacd.cpp $(BUILD)/libampdac.so
-	$(CXX) $(CXXFLAGS) -Iinclude -o $@ src/ampdacd.cpp -L$(BUILD) -lampdac -Wl,-rpath,'$$ORIGIN' -Wl,-rpath,'$$ORIGIN/../lib' -pthread
+	$(CXX) $(CXXFLAGS) -Iinclude -Icompat -o $@ src/ampdacd.cpp -L$(BUILD) -lampdac -Wl,-rpath,'$$ORIGIN' -Wl,-rpath,'$$ORIGIN/../lib' -pthread
 
 $(BUILD)/ipc_smoke: tests/ipc_smoke.c $(BUILD)/ampdac_client.o
 	$(CC) -std=c11 -O2 -Wall -Wextra -D_GNU_SOURCE -Iinclude -o $@ tests/ipc_smoke.c $(BUILD)/ampdac_client.o

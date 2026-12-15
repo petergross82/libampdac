@@ -7,6 +7,7 @@
  */
 
 #include "ampdac_ipc.h"
+#include "glibc_baseline.h"
 
 void uac2_volume_service_start();
 void uac2_volume_service_stop() noexcept;

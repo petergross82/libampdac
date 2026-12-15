@@ -4,7 +4,7 @@
 # Fedora, RHEL 9 and current openSUSE. Needs rpmbuild (Debian package: rpm).
 set -euo pipefail
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-version=0.3.24
+version=0.3.25
 release=1
 header="$root/packaging/rpm/glibc-floor.h"
 arch=$(uname -m)
@@ -33,10 +33,10 @@ make -C "$root" BUILD=build-rpm -j"$(nproc)" \
 
 # ampdacd and ampdac-cli look up libampdac.so through RPATH. On Fedora that
 # library lives in /usr/lib64, not the Debian /usr/lib the Makefile uses.
-g++ -include "$header" $cxxflags -I"$root/include" -o "$root/build-rpm/ampdacd" \
+g++ -include "$header" $cxxflags -I"$root/include" -I"$root/compat" -o "$root/build-rpm/ampdacd" \
     "$root/src/ampdacd.cpp" -L"$root/build-rpm" -lampdac \
     -Wl,-rpath,'$ORIGIN/../'"$libname" -pthread
-g++ -include "$header" $cxxflags -I"$root/include" -o "$root/build-rpm/ampdac-cli" \
+g++ -include "$header" $cxxflags -I"$root/include" -I"$root/compat" -o "$root/build-rpm/ampdac-cli" \
     "$root/examples/ampdac_cli.cpp" -L"$root/build-rpm" -lampdac \
     -Wl,-rpath,'$ORIGIN/../'"$libname"
 strip --strip-unneeded \
