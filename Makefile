@@ -73,7 +73,7 @@ $(BUILD)/ipc_smoke: tests/ipc_smoke.c $(BUILD)/ampdac_client.o
 	$(CC) -std=c11 -O2 -Wall -Wextra -D_GNU_SOURCE -Iinclude -o $@ tests/ipc_smoke.c $(BUILD)/ampdac_client.o
 
 $(BUILD)/pcm_ampdac.o: alsa/pcm_ampdac.c $(BUILD)/ampdac_client.o | $(BUILD)
-	$(CC) -std=c11 -fPIC -DPIC -O2 -Wall -Wextra -D_GNU_SOURCE -Iinclude $(ALSA_CFLAGS) -c $< -o $@
+	$(CC) -std=c11 -fPIC -DPIC -O2 -Wall -Wextra -D_GNU_SOURCE -Iinclude -Icompat $(ALSA_CFLAGS) -c $< -o $@
 
 $(BUILD)/libasound_module_pcm_ampdac.so: $(BUILD)/pcm_ampdac.o $(BUILD)/ampdac_client.o
 	$(CC) -shared -o $@ $^ $(ALSA_LIBS)
