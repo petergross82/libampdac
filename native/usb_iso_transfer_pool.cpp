@@ -15,6 +15,7 @@
 
 #include <algorithm>   // std::min — used in underrun partial-fill path
 #include <android/log.h>
+#include <atomic>
 #include <cerrno>
 #include <chrono>      // steady_clock — DSD stall observation window timing
 #include <cstdlib>     // posix_memalign, free
@@ -31,6 +32,18 @@ static constexpr const char *POOL_TAG = "IsoTransferPool";
 #define PLOGI(...) __android_log_print(ANDROID_LOG_INFO,  POOL_TAG, __VA_ARGS__)
 #define PLOGW(...) __android_log_print(ANDROID_LOG_WARN,  POOL_TAG, __VA_ARGS__)
 #define PLOGE(...) __android_log_print(ANDROID_LOG_ERROR, POOL_TAG, __VA_ARGS__)
+
+namespace {
+std::atomic<int> g_output_hold{0};
+}
+
+void iso_output_hold(bool hold) noexcept {
+    g_output_hold.store(hold ? 1 : 0, std::memory_order_release);
+}
+
+bool iso_output_hold_active() noexcept {
+    return g_output_hold.load(std::memory_order_acquire) != 0;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Compile-time and run-time constants
@@ -678,8 +691,15 @@ void iso_transfer_callback(libusb_transfer *transfer)
     const auto  required = static_cast<std::size_t>(new_total);  // Bresenham-exact
 
     SpscRingBuffer *const ring = slot->pool->ring_buffer();
+    const bool held = iso_output_hold_active();
 
-    if (slot->pool->render_pcm_fade(buf8, required)) {
+    if (held) {
+        if (slot->pool->idle_is_dop()) {
+            slot->pool->fill_gap(buf8, 0, required);
+        } else {
+            slot->pool->fill_idle(buf8, required);
+        }
+    } else if (slot->pool->render_pcm_fade(buf8, required)) {
         /* Track change: finish the ramp before taking any new samples. */
     } else if (__builtin_expect(ring != nullptr, 1)) {
         // ── Fast path: ring has a full transfer's worth of decoded audio ──────
@@ -734,9 +754,11 @@ void iso_transfer_callback(libusb_transfer *transfer)
             slot->pool->fill_idle(buf8, required);
         }
     }
-    slot->pool->observe_dop_pcm(buf8, required);
-    slot->pool->restamp_dop(buf8, required);
-    slot->pool->note_pcm_tail(buf8, required);
+    if (!held || slot->pool->idle_is_dop()) {
+        slot->pool->observe_dop_pcm(buf8, required);
+        slot->pool->restamp_dop(buf8, required);
+    }
+    if (!held) slot->pool->note_pcm_tail(buf8, required);
 
     // ── 7. Apply Bresenham packet lengths to the transfer descriptor ──────────
     //

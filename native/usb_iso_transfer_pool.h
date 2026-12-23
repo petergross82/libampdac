@@ -95,6 +95,10 @@ struct libusb_device_handle;
 // include spsc_ring_buffer.h directly.
 class SpscRingBuffer;
 
+/** Pause: callbacks write silence and leave the ring unread until cleared. */
+void iso_output_hold(bool hold) noexcept;
+bool iso_output_hold_active() noexcept;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Pool configuration
 // ─────────────────────────────────────────────────────────────────────────────

@@ -231,6 +231,9 @@ ampdac_status ampdac_negotiated_format(const ampdac_session *session,
 
 ampdac_status ampdac_start(ampdac_session *session);
 
+/** While held, the USB stream emits silence and does not consume the ring. */
+void ampdac_output_hold(int hold);
+
 /**
  * Discard audio queued for the DAC and keep the USB stream running.
  * The next samples are played from silence; the interface is not released.
