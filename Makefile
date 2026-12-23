@@ -61,7 +61,7 @@ $(BUILD)/ampdac-cli: examples/ampdac_cli.cpp $(BUILD)/libampdac.so
 	$(CXX) $(CXXFLAGS) -Iinclude -Icompat -o $@ examples/ampdac_cli.cpp -L$(BUILD) -lampdac -Wl,-rpath,'$$ORIGIN'
 
 $(BUILD)/ampdac_client.o: src/ampdac_client.c $(HDRS) | $(BUILD)
-	$(CC) -std=c11 -fPIC -O2 -Wall -Wextra -D_GNU_SOURCE -Iinclude -c $< -o $@
+	$(CC) -std=c11 -fPIC -O2 -Wall -Wextra -D_GNU_SOURCE -Iinclude -Icompat -c $< -o $@
 
 $(BUILD)/libampdac_client.so: $(BUILD)/ampdac_client.o
 	$(CC) -shared -o $@ $^

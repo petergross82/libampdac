@@ -95,6 +95,10 @@ The streaming alternate comes back at 0 dB, so the first exclusive open of
 a process was louder than the next one. If the unit still reports full
 scale, the level is −21 dB. K7 and Thesycon firmware are not written.
 
+Release 0.3.27 publishes that KA17 knob only once per process. A later
+open that still reads 0 dB does not park the stream again. While the host
+holds the output, the USB stream emits silence and does not drain the ring.
+
 On moOde, a separate difference applies: the kernel path resamples to 96 kHz
 by default. libampdac does not, so the file rate reaches the DAC unchanged.
 

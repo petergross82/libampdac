@@ -4,7 +4,7 @@
 # Fedora, RHEL 9 and current openSUSE. Needs rpmbuild (Debian package: rpm).
 set -euo pipefail
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-version=0.3.25
+version=0.3.27
 release=1
 header="$root/packaging/rpm/glibc-floor.h"
 arch=$(uname -m)
