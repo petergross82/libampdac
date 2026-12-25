@@ -99,6 +99,12 @@ Release 0.3.27 publishes that KA17 knob only once per process. A later
 open that still reads 0 dB does not park the stream again. While the host
 holds the output, the USB stream emits silence and does not drain the ring.
 
+Release 0.3.28 treats a DAC with a writable Feature Unit and HID volume
+keys as host-owned. The first start of that DAC is no louder than −30 dB.
+A knob DAC stays at unity sample gain, and its own knob is left alone.
+Linux reads the DAC keys in `ampdacd`. Android leaves those keys to the
+system stream, and the player writes the Feature Unit.
+
 On moOde, a separate difference applies: the kernel path resamples to 96 kHz
 by default. libampdac does not, so the file rate reaches the DAC unchanged.
 

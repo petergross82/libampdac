@@ -267,6 +267,24 @@ int ampdac_write(ampdac_session *session, const void *pcm, size_t bytes);
 /** Volume UI position in [0, 1]. Applied on subsequent writes. */
 void ampdac_set_volume(ampdac_session *session, float volume);
 
+/**
+ * System volume for a host-owned DAC. Writes the Feature Unit and leaves
+ * sample gain at unity. A knob DAC ignores this.
+ */
+void ampdac_set_feature_volume(ampdac_session *session, float position);
+
+/** 1 when this session's DAC asks the host to set volume. */
+int ampdac_host_owns_volume(const ampdac_session *session);
+
+/** STREAM_MUSIC position that matches -30 dB, or a negative value. */
+float ampdac_feature_safe_position(ampdac_session *session);
+
+/** 1 while the first start still has to lower a loud system slider. */
+int ampdac_feature_needs_align(const ampdac_session *session);
+
+/** Current Feature Unit position, 0..1, or a negative value. */
+float ampdac_feature_position(ampdac_session *session);
+
 void ampdac_close(ampdac_session *session);
 
 #ifdef __cplusplus

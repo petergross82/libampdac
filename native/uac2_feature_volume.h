@@ -28,6 +28,13 @@ bool uac2_hid_parse_consumer_volume(const uint8_t *desc,
                                     Uac2HidVolumeReport *out) noexcept;
 
 /**
+ * True when the DAC asks the host to set volume: a writable Feature Unit
+ * and HID consumer volume keys. A knob DAC leaves this false, and the
+ * sample path then stays at unity.
+ */
+bool uac2_host_owns_volume(libusb_device_handle *handle) noexcept;
+
+/**
  * Background reader for HID volume buttons. It claims only the HID
  * interface. While libampdac is playing, that claim moves onto the
  * playback handle so the button read and the isochronous stream share
@@ -77,12 +84,30 @@ int uac2_volume_service_reread(struct libusb_device_handle *handle);
 /**
  * A streaming alt on some FiiO units comes up at 0 dB. If the level saved
  * before that change is full scale, replace it with the last chosen level
- * (or -21 dB) so the first samples are not at maximum.
+ * (or -30 dB) so the first samples are not at maximum.
  */
 void uac2_volume_service_cap_full_scale(void);
 
 /**
- * KA13 volume is the host's. Write the level the buttons last selected
- * (starting at -21 dB, not 0 dB). Other DACs are not passed here.
+ * Host-owned volume. The first start writes a level no louder than -30 dB.
+ * A later start, including resume after pause, writes the level the buttons
+ * already chose. A first start quieter than -30 dB is kept.
  */
 void uac2_volume_service_lock_full(struct libusb_device_handle *handle);
+
+/**
+ * Host-owned volume from the system slider, 0..1. The first call stays no
+ * louder than -30 dB. A later call follows the slider, including above
+ * -30 dB. A knob DAC ignores this. Sample gain stays at unity.
+ */
+void uac2_volume_service_set_position(struct libusb_device_handle *handle,
+                                      float position);
+
+/** Slider position of -30 dB on this Feature Unit, or -1 if unread. */
+float uac2_volume_service_safe_position(struct libusb_device_handle *handle);
+
+/** 1 while the first Android start still has to lower a loud STREAM_MUSIC. */
+int uac2_volume_service_needs_align(void);
+
+/** Current host-owned slider position, 0..1, or -1 if unread. */
+float uac2_volume_service_position(struct libusb_device_handle *handle);

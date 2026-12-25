@@ -438,6 +438,9 @@ struct ampdac_session {
     /* USB idVendor. 0x152a is Thesycon's own vendor ID; the product
      * string is whatever brand the firmware was built for. */
     uint16_t vendor_id = 0;
+    /* True when volume keys go to the host and the Feature Unit is writable.
+     * Sample gain may then leave unity. A knob DAC keeps this false. */
+    bool host_volume = false;
 };
 
 namespace {
@@ -762,14 +765,18 @@ ampdac_status program_usb_stream(
                 session->endpoint.alt_setting);
         trace_line(line);
     }
-    /* The streaming alt brings KA13 and KA17 back to 0 dB. Write the level
-     * back before any isochronous transfer. K7 and the SMSL keep their knob. */
+    /* A host-owned DAC comes back at 0 dB after the streaming alt. Write a
+     * safe level before any isochronous transfer. A knob DAC keeps its knob,
+     * and KA17 still gets its own knob written back. */
+    session->host_volume = uac2_host_owns_volume(ctx->device_handle);
     {
-        libusb_device_descriptor volume_desc{};
-        if (libusb_get_device_descriptor(libusb_get_device(ctx->device_handle),
-                                         &volume_desc) == LIBUSB_SUCCESS &&
-            volume_desc.idVendor == 0x2972U &&
-            volume_desc.idProduct == 0x0062U) {
+        char line[64];
+        std::snprintf(line, sizeof line, "volume: %s",
+                      session->host_volume ? "host" : "device");
+        trace_line(line);
+    }
+    {
+        if (session->host_volume) {
             uac2_volume_service_lock_full(ctx->device_handle);
         } else if (ka17) {
             uac2_volume_service_cap_full_scale();
@@ -1294,7 +1301,8 @@ extern "C" ampdac_status ampdac_configure_pcm(
     if (usb_st != AMPDAC_OK) return usb_st;
 
     session->format = config->format;
-    session->volume.store(config->volume, std::memory_order_relaxed);
+    session->volume.store(session->host_volume ? config->volume : 1.0f,
+                          std::memory_order_relaxed);
     session->dsd = false;
     session->pcm_fade_in_left = 0;
     session->pcm_fade_in_total = 0;
@@ -2013,7 +2021,43 @@ extern "C" void ampdac_set_volume(ampdac_session *session, float volume) {
     if (session == nullptr) return;
     if (volume < 0.0f) volume = 0.0f;
     if (volume > 1.0f) volume = 1.0f;
+    if (!session->host_volume) {
+        volume = 1.0f;
+    }
     session->volume.store(volume, std::memory_order_relaxed);
+}
+
+extern "C" void ampdac_set_feature_volume(ampdac_session *session, float position) {
+    if (session == nullptr || session->ctx == nullptr || !session->host_volume) {
+        return;
+    }
+    session->volume.store(1.0f, std::memory_order_relaxed);
+    uac2_volume_service_set_position(session->ctx->device_handle, position);
+}
+
+extern "C" int ampdac_host_owns_volume(const ampdac_session *session) {
+    return session != nullptr && session->host_volume ? 1 : 0;
+}
+
+extern "C" float ampdac_feature_safe_position(ampdac_session *session) {
+    if (session == nullptr || session->ctx == nullptr || !session->host_volume) {
+        return -1.0f;
+    }
+    return uac2_volume_service_safe_position(session->ctx->device_handle);
+}
+
+extern "C" int ampdac_feature_needs_align(const ampdac_session *session) {
+    if (session == nullptr || !session->host_volume) {
+        return 0;
+    }
+    return uac2_volume_service_needs_align();
+}
+
+extern "C" float ampdac_feature_position(ampdac_session *session) {
+    if (session == nullptr || session->ctx == nullptr || !session->host_volume) {
+        return -1.0f;
+    }
+    return uac2_volume_service_position(session->ctx->device_handle);
 }
 
 extern "C" void ampdac_set_log(void (*fn)(const char *)) {

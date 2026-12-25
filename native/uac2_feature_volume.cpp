@@ -16,9 +16,11 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <linux/input.h>
 
@@ -36,7 +38,14 @@ namespace {
  *  0 is full scale. The two paths must store this same number: adding a
  *  step onto a stale copy makes the next driver quieter than the one
  *  the listener just set. */
-std::atomic<int> g_ka13_level{-21 * 256};
+constexpr int kSafeStartDb = -30;
+constexpr int kSafeStartLevel = kSafeStartDb * 256;
+std::atomic<int> g_ka13_level{kSafeStartLevel};
+/** The -30 dB cap belongs to the first start of this DAC. Pause and
+ *  resume keep the level the buttons already chose. */
+std::atomic<bool> g_safe_start_applied{false};
+/** First Android start still has to line STREAM_MUSIC up with -30 dB. */
+std::atomic<bool> g_need_align{false};
 
 constexpr uint8_t kAudioClass = 0x01U;
 constexpr uint8_t kAudioControlSubclass = 0x01U;
@@ -345,6 +354,53 @@ int read_hid_report_descriptor(libusb_device_handle *handle,
             kControlTimeoutMs);
 }
 
+bool hid_reports_volume_keys(libusb_device_handle *handle) {
+    libusb_device *device = libusb_get_device(handle);
+    libusb_config_descriptor *config = nullptr;
+    int rc = libusb_get_active_config_descriptor(device, &config);
+    if (rc != LIBUSB_SUCCESS) {
+        rc = libusb_get_config_descriptor(device, 0, &config);
+    }
+    if (rc != LIBUSB_SUCCESS || config == nullptr) {
+        return false;
+    }
+
+    bool found = false;
+    for (int i = 0; i < config->bNumInterfaces && !found; ++i) {
+        const libusb_interface &iface = config->interface[i];
+        if (iface.num_altsetting < 1) {
+            continue;
+        }
+        const libusb_interface_descriptor &alt = iface.altsetting[0];
+        if (alt.bInterfaceClass != kHidClass) {
+            continue;
+        }
+        uint8_t desc[kHidReportBytes];
+        int n = read_hid_report_descriptor(handle, alt.bInterfaceNumber, desc, sizeof(desc));
+        bool claimed = false;
+        if (n < 0) {
+            (void)libusb_detach_kernel_driver(handle, alt.bInterfaceNumber);
+            if (libusb_claim_interface(handle, alt.bInterfaceNumber) == LIBUSB_SUCCESS) {
+                claimed = true;
+                n = read_hid_report_descriptor(
+                        handle, alt.bInterfaceNumber, desc, sizeof(desc));
+            }
+        }
+        Uac2HidVolumeReport report;
+        if (n > 0 &&
+            uac2_hid_parse_consumer_volume(desc, static_cast<std::size_t>(n), &report) &&
+            (report.up_bit >= 0 || report.down_bit >= 0 || report.relative_bit >= 0)) {
+            found = true;
+        }
+        if (claimed) {
+            (void)libusb_release_interface(handle, alt.bInterfaceNumber);
+            (void)libusb_attach_kernel_driver(handle, alt.bInterfaceNumber);
+        }
+    }
+    libusb_free_config_descriptor(config);
+    return found;
+}
+
 bool find_hid_volume(libusb_device_handle *handle, HidCandidate *out) {
     libusb_device *device = libusb_get_device(handle);
     libusb_config_descriptor *config = nullptr;
@@ -636,6 +692,45 @@ bool uac2_hid_parse_consumer_volume(const uint8_t *desc,
 
 namespace {
 
+void vol_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+int volume_percent(int level, int minimum, int maximum) {
+    if (maximum <= minimum) {
+        return 0;
+    }
+    if (level < minimum) {
+        level = minimum;
+    }
+    if (level > maximum) {
+        level = maximum;
+    }
+    return ((level - minimum) * 100 + (maximum - minimum) / 2) / (maximum - minimum);
+}
+
+void show_volume_osd(int percent) {
+    static unsigned seq = 0;
+    ++seq;
+    FILE *file = std::fopen("/run/ampdac.osd", "w");
+    if (file == nullptr) {
+        return;
+    }
+    std::fprintf(file, "%u %d\n", seq, percent);
+    std::fclose(file);
+    (void)chmod("/run/ampdac.osd", 0644);
+}
+
+void grab_volume_keys(int fd) {
+    if (fd < 0) {
+        return;
+    }
+    const int grab = 1;
+    if (::ioctl(fd, EVIOCGRAB, grab) != 0) {
+        vol_note("volume keys stay shared with the desktop");
+        return;
+    }
+    vol_note("volume keys grabbed from the desktop");
+}
+
 void vol_note(const char *fmt, ...) {
     char buf[320];
     va_list args;
@@ -693,8 +788,12 @@ void apply_volume_step(libusb_device_handle *handle,
     } else {
         volume->current = current;
     }
+    /* One KA13 tick is 1 dB. The desktop moved this sink by 5% per
+     * press, about 3 dB across the 63 dB range. Keep that press size
+     * now that the keys no longer reach the desktop. */
+    constexpr int kPressTicks = 3;
     const int32_t next32 = static_cast<int32_t>(current) +
-            direction * static_cast<int32_t>(volume->step);
+            direction * static_cast<int32_t>(volume->step) * kPressTicks;
     int16_t next = static_cast<int16_t>(next32);
     if (next32 > volume->maximum) {
         next = volume->maximum;
@@ -1018,12 +1117,12 @@ bool step_kernel_mixer(uint16_t vid, uint16_t pid, int direction) {
     }
     char cmd[256];
     std::snprintf(cmd, sizeof(cmd), "/usr/bin/amixer -q -c %s set '%s' %s",
-                  card.c_str(), control.c_str(), direction > 0 ? "1+" : "1-");
+                  card.c_str(), control.c_str(), direction > 0 ? "3+" : "3-");
     if (std::system(cmd) != 0) {
         return false;
     }
     vol_note("hardware volume via %s %s %s",
-             card.c_str(), control.c_str(), direction > 0 ? "1+" : "1-");
+             card.c_str(), control.c_str(), direction > 0 ? "3+" : "3-");
     return true;
 }
 
@@ -1057,12 +1156,135 @@ bool kernel_card_present(uint16_t vid, uint16_t pid) {
  *  write the shared level, and write it again if that 0 dB comes back
  *  during the switch. A card that was already up is read, not overwritten,
  *  unless it is sitting at full scale over a quieter saved level. */
+bool usb_device_present(uint16_t vid, uint16_t pid) {
+    DIR *dir = opendir("/sys/bus/usb/devices");
+    if (dir == nullptr) {
+        return false;
+    }
+    bool found = false;
+    while (dirent *ent = readdir(dir)) {
+        if (ent->d_name[0] == '.') {
+            continue;
+        }
+        char path[320];
+        std::snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/idVendor", ent->d_name);
+        std::ifstream vendor_in(path);
+        unsigned vendor = 0;
+        if (!(vendor_in >> std::hex >> vendor) || vendor != vid) {
+            continue;
+        }
+        std::snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/idProduct", ent->d_name);
+        std::ifstream product_in(path);
+        unsigned product = 0;
+        if (product_in >> std::hex >> product && product == pid) {
+            found = true;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
+int usb_device_count() {
+    DIR *dir = opendir("/sys/bus/usb/devices");
+    if (dir == nullptr) {
+        return -1;
+    }
+    int count = 0;
+    while (dirent *ent = readdir(dir)) {
+        if (ent->d_name[0] == '.') {
+            continue;
+        }
+        char path[320];
+        std::snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/idVendor", ent->d_name);
+        if (access(path, F_OK) == 0) {
+            ++count;
+        }
+    }
+    closedir(dir);
+    return count;
+}
+
+bool host_volume_ids(uint16_t *vid_out, uint16_t *pid_out) {
+    if (vid_out == nullptr || pid_out == nullptr) {
+        return false;
+    }
+    static uint16_t cached_vid = 0;
+    static uint16_t cached_pid = 0;
+    static bool cached_host = false;
+    static bool scanned = false;
+    static int scanned_count = -1;
+    if (cached_host && usb_device_present(cached_vid, cached_pid)) {
+        *vid_out = cached_vid;
+        *pid_out = cached_pid;
+        return true;
+    }
+    const int usb_count = usb_device_count();
+    if (scanned && !cached_host && usb_count == scanned_count) {
+        return false;
+    }
+    scanned = true;
+    scanned_count = usb_count;
+    cached_host = false;
+    cached_vid = 0;
+    cached_pid = 0;
+    libusb_context *usb = nullptr;
+    if (libusb_init(&usb) != LIBUSB_SUCCESS) {
+        return false;
+    }
+    libusb_device **list = nullptr;
+    const ssize_t count = libusb_get_device_list(usb, &list);
+    bool found = false;
+    if (count >= 0) {
+        for (ssize_t i = 0; i < count && !found; ++i) {
+            if (!device_is_uac2(list[i])) {
+                continue;
+            }
+            libusb_device_handle *handle = nullptr;
+            if (libusb_open(list[i], &handle) != LIBUSB_SUCCESS) {
+                continue;
+            }
+            if (uac2_host_owns_volume(handle)) {
+                libusb_device_descriptor desc{};
+                if (libusb_get_device_descriptor(list[i], &desc) == LIBUSB_SUCCESS) {
+                    *vid_out = desc.idVendor;
+                    *pid_out = desc.idProduct;
+                    cached_vid = desc.idVendor;
+                    cached_pid = desc.idProduct;
+                    cached_host = true;
+                    found = true;
+                }
+            }
+            libusb_close(handle);
+        }
+    }
+    if (list != nullptr) {
+        libusb_free_device_list(list, 1);
+    }
+    libusb_exit(usb);
+    return found;
+}
+
 void follow_kernel_card() {
-    constexpr uint16_t kVid = 0x2972;
-    constexpr uint16_t kPid = 0x0062;
+    uint16_t kVid = 0;
+    uint16_t kPid = 0;
+    if (!host_volume_ids(&kVid, &kPid)) {
+        g_safe_start_applied.store(false, std::memory_order_relaxed);
+        g_need_align.store(false, std::memory_order_relaxed);
+        g_ka13_level.store(kSafeStartLevel, std::memory_order_relaxed);
+        return;
+    }
     static bool primed = false;
     static bool up = false;
+    static uint16_t seen_vid = 0;
+    static uint16_t seen_pid = 0;
     static std::chrono::steady_clock::time_point guard_until{};
+    if (seen_vid != kVid || seen_pid != kPid) {
+        primed = false;
+        up = false;
+        seen_vid = kVid;
+        seen_pid = kPid;
+    }
 
     const bool now = kernel_card_present(kVid, kPid);
     const auto tick = std::chrono::steady_clock::now();
@@ -1070,33 +1292,36 @@ void follow_kernel_card() {
         primed = true;
         up = now;
         if (!now) {
-            g_ka13_level.store(load_published_level(
-                    g_ka13_level.load(std::memory_order_relaxed)),
-                    std::memory_order_relaxed);
             return;
         }
         int live = 0;
         int raw = 0;
         int max_raw = 0;
-        const int saved = load_published_level(
-                g_ka13_level.load(std::memory_order_relaxed));
         if (read_kernel_level(kVid, kPid, &live, &raw, &max_raw) &&
-            max_raw > 0 && raw >= max_raw && saved < 0) {
-            g_ka13_level.store(saved, std::memory_order_relaxed);
-            (void)write_kernel_level(kVid, kPid, saved);
+            live > kSafeStartLevel) {
+            const int safe = kSafeStartLevel;
+            g_ka13_level.store(safe, std::memory_order_relaxed);
+            publish_level(safe);
+            g_safe_start_applied.store(true, std::memory_order_relaxed);
+            (void)write_kernel_level(kVid, kPid, safe);
             guard_until = tick + std::chrono::seconds(4);
             return;
         }
         if (read_kernel_level(kVid, kPid, &live, &raw, &max_raw)) {
             g_ka13_level.store(live, std::memory_order_relaxed);
-            publish_level(live);
         }
         return;
     }
     if (now && !up) {
-        const int level = load_published_level(
+        int level = load_published_level(
                 g_ka13_level.load(std::memory_order_relaxed));
+        if (!g_safe_start_applied.load(std::memory_order_relaxed) &&
+            level > kSafeStartLevel) {
+            level = kSafeStartLevel;
+            g_safe_start_applied.store(true, std::memory_order_relaxed);
+        }
         g_ka13_level.store(level, std::memory_order_relaxed);
+        publish_level(level);
         (void)write_kernel_level(kVid, kPid, level);
         guard_until = tick + std::chrono::seconds(4);
     }
@@ -1110,7 +1335,7 @@ void follow_kernel_card() {
         int max_raw = 0;
         const int want = g_ka13_level.load(std::memory_order_relaxed);
         if (read_kernel_level(kVid, kPid, &live, &raw, &max_raw) &&
-            max_raw > 0 && raw >= max_raw && want < 0) {
+            live > want) {
             (void)write_kernel_level(kVid, kPid, want);
         }
     }
@@ -1646,6 +1871,7 @@ struct VolumeService {
                 feature.ac_interface = audio_ac;
                 apply_volume_step(audio, &feature, direction, &mute_cleared);
                 note_feature_level(feature);
+                show_volume_osd(volume_percent(feature.current, feature.minimum, feature.maximum));
                 return;
             }
         }
@@ -1658,6 +1884,7 @@ struct VolumeService {
                 if (level < -16128) level = -16128;
                 g_ka13_level.store(level, std::memory_order_relaxed);
                 publish_level(level);
+                show_volume_osd(volume_percent(raw, 0, max_raw));
             }
         }
     }
@@ -1668,6 +1895,15 @@ struct VolumeService {
     }
 
     int open_ka13_keys() {
+        uint16_t want_vid = 0;
+        uint16_t want_pid = 0;
+        if (!host_volume_ids(&want_vid, &want_pid)) {
+            return -1;
+        }
+        char want_vendor[8];
+        char want_product[8];
+        std::snprintf(want_vendor, sizeof(want_vendor), "%04x", want_vid);
+        std::snprintf(want_product, sizeof(want_product), "%04x", want_pid);
         int chosen = -1;
         for (int n = 0; n < 32; ++n) {
             char path[80];
@@ -1675,14 +1911,14 @@ struct VolumeService {
                           "/sys/class/input/event%d/device/id/vendor", n);
             std::ifstream vendor_in(path);
             std::string vendor;
-            if (!std::getline(vendor_in, vendor) || vendor != "2972") {
+            if (!std::getline(vendor_in, vendor) || vendor != want_vendor) {
                 continue;
             }
             std::snprintf(path, sizeof(path),
                           "/sys/class/input/event%d/device/id/product", n);
             std::ifstream product_in(path);
             std::string product;
-            if (!std::getline(product_in, product) || product != "0062") {
+            if (!std::getline(product_in, product) || product != want_product) {
                 continue;
             }
             std::snprintf(path, sizeof(path), "/dev/input/event%d", n);
@@ -1695,6 +1931,7 @@ struct VolumeService {
             }
             chosen = fd;
             key_dev = path;
+            grab_volume_keys(chosen);
             std::snprintf(path, sizeof(path),
                           "/sys/class/input/event%d/device/name", n);
             std::ifstream name_in(path);
@@ -1706,8 +1943,8 @@ struct VolumeService {
         }
         if (chosen >= 0) {
             std::lock_guard<std::mutex> lock(mu);
-            device_vid = 0x2972;
-            device_pid = 0x0062;
+            device_vid = want_vid;
+            device_pid = want_pid;
         }
         return chosen;
     }
@@ -1724,14 +1961,21 @@ struct VolumeService {
                 continue;
             }
             link[got] = '\0';
-            if (std::strstr(link, "2972:0062") == nullptr) {
+            uint16_t want_vid = 0;
+            uint16_t want_pid = 0;
+            if (!host_volume_ids(&want_vid, &want_pid)) {
+                return -1;
+            }
+            char want[16];
+            std::snprintf(want, sizeof(want), "%04x:%04x", want_vid, want_pid);
+            if (std::strstr(link, want) == nullptr) {
                 continue;
             }
             std::snprintf(path, sizeof(path), "/dev/hidraw%d", n);
             const int fd = ::open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
             if (fd >= 0) {
                 hid_dev = path;
-                vol_note("KA13 volume keys follow %s", path);
+                vol_note("volume keys follow %s", path);
                 return fd;
             }
         }
@@ -1759,10 +2003,10 @@ struct VolumeService {
     }
 
     void run() {
-        /* KA13 volume buttons are ordinary consumer keys. usbhid owns
+        /* Host-owned volume buttons are ordinary consumer keys. usbhid owns
          * the HID interface; claiming it from here detaches that driver
-         * and stalls isochronous feedback on this host. KA17, K7 and the
-         * SMSL apply their own knobs and are left alone. */
+         * and stalls isochronous feedback on this host. A DAC with its own
+         * knob is left alone. */
         int fd = -1;
         int hid = -1;
         while (!stop.load(std::memory_order_acquire)) {
@@ -1785,7 +2029,7 @@ struct VolumeService {
             if (fd < 0) {
                 fd = open_ka13_keys();
                 if (fd >= 0) {
-                    vol_note("KA13 volume keys follow the kernel input device");
+                    vol_note("volume keys follow the kernel input device");
                 }
             }
             if (hid < 0) {
@@ -1885,7 +2129,27 @@ VolumeService *g_service = nullptr;
 
 }  // namespace
 
+bool uac2_host_owns_volume(libusb_device_handle *handle) noexcept {
+    if (handle == nullptr) {
+        return false;
+    }
+    const int ac = audio_control_interface(libusb_get_device(handle));
+    if (ac < 0) {
+        return false;
+    }
+    FeatureVolume feature;
+    if (!find_feature_volume(handle, ac, &feature)) {
+        return false;
+    }
+    return hid_reports_volume_keys(handle);
+}
+
 void uac2_volume_service_start() {
+#ifdef __ANDROID__
+    /* The app cannot open the kernel volume nodes. Android already turns
+     * the DAC keys into STREAM_MUSIC, and the player writes that level. */
+    return;
+#else
     if (g_service != nullptr) {
         return;
     }
@@ -1903,6 +2167,7 @@ void uac2_volume_service_start() {
         g_service = nullptr;
         delete service;
     }
+#endif
 }
 
 void uac2_volume_service_stop() noexcept {
@@ -2083,7 +2348,22 @@ void uac2_volume_service_lock_full(libusb_device_handle *handle) {
     if (parsed.mute_channel >= 0) {
         (void)set_u8(handle, ac, parsed.unit_id, kCsMute, parsed.mute_channel, 0);
     }
-    int level = load_published_level(g_ka13_level.load(std::memory_order_relaxed));
+    int level = parsed.current;
+    const int remembered = uac2_volume_service_level();
+    if (remembered < 0) {
+        level = remembered;
+    }
+    if (g_safe_start_applied.load(std::memory_order_relaxed)) {
+        level = load_published_level(
+                g_ka13_level.load(std::memory_order_relaxed));
+        g_need_align.store(false, std::memory_order_relaxed);
+    } else if (level > kSafeStartLevel) {
+        level = kSafeStartLevel;
+        g_need_align.store(true, std::memory_order_relaxed);
+    } else {
+        g_need_align.store(true, std::memory_order_relaxed);
+    }
+    g_safe_start_applied.store(true, std::memory_order_relaxed);
     if (level > parsed.maximum) level = parsed.maximum;
     if (level < parsed.minimum) level = parsed.minimum;
     g_ka13_level.store(level, std::memory_order_relaxed);
@@ -2101,6 +2381,106 @@ void uac2_volume_service_lock_full(libusb_device_handle *handle) {
              wrote ? "ok" : "failed");
 }
 
+float uac2_volume_service_safe_position(libusb_device_handle *handle) {
+    if (handle == nullptr) {
+        return -1.0f;
+    }
+    const int ac = audio_control_interface(libusb_get_device(handle));
+    if (ac < 0) {
+        return -1.0f;
+    }
+    FeatureVolume parsed;
+    if (!find_feature_volume(handle, ac, &parsed) ||
+        !load_range_and_current(handle, &parsed)) {
+        return -1.0f;
+    }
+    const int span = static_cast<int>(parsed.maximum) - static_cast<int>(parsed.minimum);
+    if (span <= 0) {
+        return -1.0f;
+    }
+    int level = kSafeStartLevel;
+    if (level > parsed.maximum) level = parsed.maximum;
+    if (level < parsed.minimum) level = parsed.minimum;
+    return static_cast<float>(level - parsed.minimum) / static_cast<float>(span);
+}
+
+int uac2_volume_service_needs_align(void) {
+    return g_need_align.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+float uac2_volume_service_position(libusb_device_handle *handle) {
+    if (handle == nullptr) {
+        return -1.0f;
+    }
+    const int ac = audio_control_interface(libusb_get_device(handle));
+    if (ac < 0) {
+        return -1.0f;
+    }
+    FeatureVolume parsed;
+    if (!find_feature_volume(handle, ac, &parsed) ||
+        !load_range_and_current(handle, &parsed)) {
+        return -1.0f;
+    }
+    const int span = static_cast<int>(parsed.maximum) - static_cast<int>(parsed.minimum);
+    if (span <= 0) {
+        return -1.0f;
+    }
+    int level = g_ka13_level.load(std::memory_order_relaxed);
+    if (level > parsed.maximum) level = parsed.maximum;
+    if (level < parsed.minimum) level = parsed.minimum;
+    return static_cast<float>(level - parsed.minimum) / static_cast<float>(span);
+}
+
+void uac2_volume_service_set_position(libusb_device_handle *handle, float position) {
+    if (handle == nullptr) {
+        return;
+    }
+    if (position < 0.0f) position = 0.0f;
+    if (position > 1.0f) position = 1.0f;
+    const int ac = audio_control_interface(libusb_get_device(handle));
+    if (ac < 0) {
+        return;
+    }
+    FeatureVolume parsed;
+    if (!find_feature_volume(handle, ac, &parsed) ||
+        !load_range_and_current(handle, &parsed)) {
+        vol_note("volume slider unread");
+        return;
+    }
+    const int span = static_cast<int>(parsed.maximum) - static_cast<int>(parsed.minimum);
+    int level = static_cast<int>(parsed.minimum) +
+            static_cast<int>(position * static_cast<float>(span) + 0.5f);
+    if (g_need_align.load(std::memory_order_relaxed)) {
+        const int held = g_ka13_level.load(std::memory_order_relaxed);
+        if (level > held) {
+            level = held;
+        }
+        if (level > kSafeStartLevel) {
+            level = kSafeStartLevel;
+        }
+    }
+    g_need_align.store(false, std::memory_order_relaxed);
+    if (level > parsed.maximum) level = parsed.maximum;
+    if (level < parsed.minimum) level = parsed.minimum;
+    if (parsed.mute_channel >= 0) {
+        const uint8_t mute = position <= 0.0f ? 1 : 0;
+        (void)set_u8(handle, ac, parsed.unit_id, kCsMute, parsed.mute_channel, mute);
+    }
+    g_ka13_level.store(level, std::memory_order_relaxed);
+    publish_level(level);
+    bool wrote = parsed.channel_count > 0;
+    for (int i = 0; i < parsed.channel_count; ++i) {
+        if (!set_s16(handle, ac, parsed.unit_id, kCsVolume,
+                     parsed.channels[i], static_cast<int16_t>(level))) {
+            wrote = false;
+        }
+    }
+    vol_note("volume slider %d (%+.2f dB) %s",
+             level,
+             static_cast<double>(level) / 256.0,
+             wrote ? "ok" : "failed");
+}
+
 void uac2_volume_service_cap_full_scale() {
     VolumeService *service = g_service;
     if (service == nullptr) {
@@ -2112,7 +2492,7 @@ void uac2_volume_service_cap_full_scale() {
     }
     int level = load_published_level(g_ka13_level.load(std::memory_order_relaxed));
     if (level >= 0) {
-        level = -21 * 256;
+        level = kSafeStartLevel;
     }
     if (level > service->feature.maximum) {
         level = service->feature.maximum;
