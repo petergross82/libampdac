@@ -2,6 +2,7 @@
 #include "glibc_baseline.h"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -20,14 +21,15 @@ static void usage() {
                  "usage:\n"
                  "  ampdac-cli list\n"
                  "  ampdac-cli probe [--vid 0xXXXX --pid 0xYYYY]\n"
-                 "  ampdac-cli play FILE [FILE ...] [--dop|--native-dsd] "
+                 "  ampdac-cli play FILE [FILE ...] [--strict] [--dop|--native-dsd] "
                  "[--vid 0xXXXX --pid 0xYYYY]\n"
                  "  ampdac-cli FILE [FILE ...]\n"
                  "      same rate/channels/DSD family → one USB session, gapless\n"
-                 "      PCM: no resample (USB clock = file rate, 16-in-32 / 24-in-32)\n"
+                 "      PCM: no resample (USB clock = file rate)\n"
                  "      DSD: demux-copy; AUTO = Native RAW if advertised, else DoP\n"
                  "      --dop forces DSD-over-PCM (clock = DSD/16, markers 0x05/0xFA)\n"
-                 "  ampdac-cli play --rate HZ --channels N --format s16le|s32le|f32le "
+                 "      --strict requires integer PCM, unity and no loss of resolution\n"
+                 "  ampdac-cli play [--strict] --rate HZ --channels N --format s16le|s24le|s32le|f32le "
                  "[--vid 0xXXXX --pid 0xYYYY] < pcm\n"
                  "  ampdac-cli tone [--rate 48000] [--hz 1000] [--seconds 20] "
                  "[--vid 0xXXXX --pid 0xYYYY]\n");
@@ -152,21 +154,23 @@ static int cmd_probe(int argc, char **argv) {
     return 0;
 }
 
-static void drain_ring(ampdac_session *session) {
-    using clock = std::chrono::steady_clock;
-    const auto deadline = clock::now() + std::chrono::milliseconds(2000);
-    while (clock::now() < deadline) {
-        ampdac_stream_stats st{};
-        if (ampdac_get_stats(session, &st) != AMPDAC_OK) return;
-        if (st.ring_bytes < 512U) return;
-        usleep(2000);
-    }
+static int finish_stream(ampdac_session *session) {
+    const auto rc = ampdac_drain(session);
+    if (rc != AMPDAC_OK) std::fprintf(stderr, "drain failed: %s\n", ampdac_last_error());
+    ampdac_integrity_stats st{};
+    if (ampdac_get_integrity(session, &st) == AMPDAC_OK)
+        std::fprintf(stderr, "USB OUT: pending=%llu B, underrun=%llu frames, "
+                     "packet errors=%llu, transfer errors=%llu\n",
+                     (unsigned long long)st.pending_wire_bytes, (unsigned long long)st.underrun_frames,
+                     (unsigned long long)st.packet_errors, (unsigned long long)st.transfer_errors);
+    return rc != AMPDAC_OK;
 }
 
 struct FileAudio {
     uint32_t rate = 0;
     uint8_t channels = 0;
     uint8_t bits = 0;
+    bool floating_point = false;
     bool dsd = false;
     uint32_t block_align = 0;
     char codec[64] = "";
@@ -176,12 +180,20 @@ static void print_stats(double elapsed, const ampdac_stream_stats &st);
 
 static int stream_from_file(ampdac_session *session, FILE *in, bool drain_at_end) {
     std::vector<uint8_t> buf(8192);
+    size_t carry = 0;
     using clock = std::chrono::steady_clock;
     const auto t0 = clock::now();
     auto last_log = t0;
     while (!g_stop.load(std::memory_order_relaxed)) {
-        const size_t n = std::fread(buf.data(), 1, buf.size(), in);
-        if (n == 0) break;
+        const size_t got = std::fread(buf.data() + carry, 1, buf.size() - carry, in);
+        if (!got) {
+            if (carry || std::ferror(in)) {
+                std::fprintf(stderr, "incomplete PCM frame or read error at EOF\n");
+                return 1;
+            }
+            break;
+        }
+        const size_t n = carry + got;
         const int written = ampdac_write(session, buf.data(), n);
         if (written < 0) {
             std::fprintf(stderr, "write failed: %s (%s)\n",
@@ -189,6 +201,8 @@ static int stream_from_file(ampdac_session *session, FILE *in, bool drain_at_end
                          ampdac_last_error());
             return 1;
         }
+        carry = n - static_cast<size_t>(written);
+        if (carry) std::memmove(buf.data(), buf.data() + written, carry);
         const auto now = clock::now();
         if (now - last_log >= std::chrono::seconds(1)) {
             ampdac_stream_stats stats{};
@@ -199,7 +213,7 @@ static int stream_from_file(ampdac_session *session, FILE *in, bool drain_at_end
         }
     }
     if (drain_at_end && !g_stop.load(std::memory_order_relaxed)) {
-        drain_ring(session);
+        return finish_stream(session);
     }
     return 0;
 }
@@ -234,9 +248,13 @@ static int stream_dsd_from_file(
     auto last_log = t0;
     while (!g_stop.load(std::memory_order_relaxed)) {
         const size_t n = std::fread(packet.data(), 1, packet.size(), in);
-        if (n == 0) break;
-        if (n != packet.size()) {
+        if (n == 0) {
+            if (std::ferror(in)) return 1;
             break;
+        }
+        if (n % src.channels || (planar && n != packet.size())) {
+            std::fprintf(stderr, "incomplete DSD packet at EOF\n");
+            return 1;
         }
 
         if (planar) {
@@ -250,14 +268,14 @@ static int stream_dsd_from_file(
                 }
             }
         } else {
-            for (std::size_t i = 0; i < packet.size(); ++i) {
+            for (std::size_t i = 0; i < n; ++i) {
                 uint8_t value = packet[i];
                 if (lsbf) value = dsd_bit_reverse(value);
                 interleaved[i] = value;
             }
         }
 
-        const int written = ampdac_write(session, interleaved.data(), interleaved.size());
+        const int written = ampdac_write(session, interleaved.data(), n);
         if (written < 0) {
             std::fprintf(stderr, "write failed: %s (%s)\n",
                          ampdac_status_string(static_cast<ampdac_status>(written)),
@@ -274,7 +292,7 @@ static int stream_dsd_from_file(
         }
     }
     if (drain_at_end && !g_stop.load(std::memory_order_relaxed)) {
-        drain_ring(session);
+        return finish_stream(session);
     }
     return 0;
 }
@@ -317,7 +335,7 @@ static ampdac_session *finish_open(ampdac_session *session) {
 
 static ampdac_session *open_configured(
         uint16_t vid, uint16_t pid,
-        uint32_t rate, uint8_t channels, ampdac_pcm_format format) {
+        uint32_t rate, uint8_t channels, ampdac_pcm_format format, bool strict) {
     ampdac_session *session = ampdac_open(vid, pid);
     if (session == nullptr) {
         std::fprintf(stderr, "open failed: %s\n", ampdac_last_error());
@@ -328,7 +346,8 @@ static ampdac_session *open_configured(
     cfg.channels = channels;
     cfg.format = format;
     cfg.volume = 1.0f;
-    const ampdac_status st = ampdac_configure_pcm(session, &cfg);
+    const ampdac_status st = ampdac_configure_pcm_ex(session, &cfg,
+            strict ? AMPDAC_PCM_STRICT : AMPDAC_PCM_COMPAT);
     if (st != AMPDAC_OK) {
         std::fprintf(stderr, "configure failed: %s (%s)\n",
                      ampdac_status_string(st), ampdac_last_error());
@@ -402,7 +421,7 @@ static int probe_file_audio(const char *path, FileAudio *info) {
             const_cast<char *>("-select_streams"),
             const_cast<char *>("a:0"),
             const_cast<char *>("-show_entries"),
-            const_cast<char *>("stream=sample_rate,channels,bits_per_raw_sample,bits_per_sample,codec_name,block_align"),
+            const_cast<char *>("stream=sample_rate,channels,bits_per_raw_sample,bits_per_sample,codec_name,block_align,sample_fmt"),
             const_cast<char *>("-of"),
             const_cast<char *>("default=noprint_wrappers=1"),
             const_cast<char *>(path),
@@ -418,6 +437,7 @@ static int probe_file_audio(const char *path, FileAudio *info) {
     unsigned raw_bits = 0;
     unsigned bits = 0;
     unsigned block_align = 0;
+    char sample_fmt[16] = "";
     char codec[64] = "";
     const char *p = out.c_str();
     while (*p != '\0') {
@@ -426,6 +446,7 @@ static int probe_file_audio(const char *path, FileAudio *info) {
         } else if (std::sscanf(p, "bits_per_raw_sample=%u", &raw_bits) == 1) {
         } else if (std::sscanf(p, "bits_per_sample=%u", &bits) == 1) {
         } else if (std::sscanf(p, "block_align=%u", &block_align) == 1) {
+        } else if (std::sscanf(p, "sample_fmt=%15s", sample_fmt) == 1) {
         } else {
             (void)std::sscanf(p, "codec_name=%63s", codec);
         }
@@ -440,13 +461,13 @@ static int probe_file_audio(const char *path, FileAudio *info) {
     info->rate = rate;
     info->channels = static_cast<uint8_t>(channels);
     info->block_align = block_align;
+    info->floating_point = std::strncmp(sample_fmt, "flt", 3) == 0 ||
+                           std::strncmp(sample_fmt, "dbl", 3) == 0;
     std::snprintf(info->codec, sizeof(info->codec), "%s", codec);
     info->dsd = std::strstr(codec, "dsd") != nullptr || raw_bits == 1U || bits == 1U;
     info->bits = static_cast<uint8_t>(raw_bits != 0U ? raw_bits : bits);
     if (info->dsd) {
         info->bits = 1;
-    } else if (info->bits == 0U) {
-        info->bits = 16;
     }
     return 0;
 }
@@ -496,9 +517,11 @@ static Decoder spawn_ffmpeg(char *const argv[]) {
     return dec;
 }
 
-static Decoder ffmpeg_decode_pcm(const char *path, bool s16) {
-    const char *fmt = s16 ? "s16le" : "s32le";
-    const char *codec = s16 ? "pcm_s16le" : "pcm_s32le";
+static Decoder ffmpeg_decode_pcm(const char *path, ampdac_pcm_format format) {
+    const bool s16 = format == AMPDAC_PCM_S16LE;
+    const bool s24 = format == AMPDAC_PCM_S24_3LE;
+    const char *fmt = s16 ? "s16le" : s24 ? "s24le" : "s32le";
+    const char *codec = s16 ? "pcm_s16le" : s24 ? "pcm_s24le" : "pcm_s32le";
     char *argv[] = {
             const_cast<char *>("ffmpeg"),
             const_cast<char *>("-hide_banner"),
@@ -538,12 +561,12 @@ static Decoder ffmpeg_decode_dsd(const char *path) {
     return spawn_ffmpeg(argv);
 }
 
-static Decoder start_decoder(const char *path, const FileAudio &src, bool s16) {
-    return src.dsd ? ffmpeg_decode_dsd(path) : ffmpeg_decode_pcm(path, s16);
+static Decoder start_decoder(const char *path, const FileAudio &src, ampdac_pcm_format format) {
+    return src.dsd ? ffmpeg_decode_dsd(path) : ffmpeg_decode_pcm(path, format);
 }
 
-static void reap_decoder(Decoder *dec, std::atomic<pid_t> *slot) {
-    if (dec == nullptr) return;
+static bool reap_decoder(Decoder *dec, std::atomic<pid_t> *slot) {
+    if (dec == nullptr) return true;
     if (dec->fp != nullptr) {
         std::fclose(dec->fp);
         dec->fp = nullptr;
@@ -553,9 +576,14 @@ static void reap_decoder(Decoder *dec, std::atomic<pid_t> *slot) {
             slot->store(0, std::memory_order_relaxed);
         }
         int status = 0;
-        waitpid(dec->pid, &status, 0);
+        pid_t waited;
+        do {
+            waited = waitpid(dec->pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
         dec->pid = 0;
+        return waited > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
     }
+    return true;
 }
 
 static bool dac_has_rate(const ampdac_capabilities &caps, uint32_t rate) {
@@ -588,12 +616,20 @@ static bool same_usb_format(const FileAudio &a, const FileAudio &b) {
 }
 
 static int play_files(const std::vector<const char *> &paths, uint16_t vid, uint16_t pid,
-                      ampdac_dsd_transport dsd_transport) {
+                      ampdac_dsd_transport dsd_transport, bool strict) {
     if (paths.empty()) return 1;
 
     std::vector<FileAudio> tracks(paths.size());
+    unsigned width = 0;
     for (size_t i = 0; i < paths.size(); ++i) {
         if (probe_file_audio(paths[i], &tracks[i]) != 0) return 1;
+        if (strict && !tracks[i].dsd &&
+            (!tracks[i].bits || tracks[i].bits > 32 || tracks[i].floating_point)) {
+            std::fprintf(stderr, "strict PCM: unsupported or unknown source precision (%s)\n", paths[i]);
+            return 1;
+        }
+        if (!tracks[i].bits) tracks[i].bits = 16;
+        if (tracks[i].bits > width) width = tracks[i].bits;
         if (tracks[i].channels != 1 && tracks[i].channels != 2) {
             std::fprintf(stderr, "need 1 or 2 channels, file has %u (%s)\n",
                          tracks[i].channels, paths[i]);
@@ -614,7 +650,9 @@ static int play_files(const std::vector<const char *> &paths, uint16_t vid, uint
 
     const FileAudio &lead = tracks[0];
     ampdac_capabilities caps{};
-    const bool have_caps = ampdac_probe(vid, pid, &caps) == AMPDAC_OK;
+    // The bounded GET_RANGE list may omit continuous ranges or other clocks.
+    // Strict PCM checks the actual configured rate via GET_CUR instead.
+    const bool have_caps = (lead.dsd || !strict) && ampdac_probe(vid, pid, &caps) == AMPDAC_OK;
     if (!lead.dsd) {
         if (have_caps && !dac_has_rate(caps, lead.rate)) {
             std::fprintf(stderr,
@@ -653,7 +691,8 @@ static int play_files(const std::vector<const char *> &paths, uint16_t vid, uint
         }
     }
 
-    const bool s16 = !lead.dsd && lead.bits <= 16U;
+    const auto format = width <= 16 ? AMPDAC_PCM_S16LE :
+                        width <= 24 ? AMPDAC_PCM_S24_3LE : AMPDAC_PCM_S32LE;
     if (lead.dsd) {
         std::fprintf(stderr,
                      "gapless %zu DSD file(s), probe=%u Hz %u ch — one USB session\n",
@@ -669,11 +708,10 @@ static int play_files(const std::vector<const char *> &paths, uint16_t vid, uint
 
     ampdac_session *session = lead.dsd
             ? open_configured_dsd(vid, pid, lead.rate, lead.channels, dsd_transport)
-            : open_configured(vid, pid, lead.rate, lead.channels,
-                              s16 ? AMPDAC_PCM_S16LE : AMPDAC_PCM_S32LE);
+            : open_configured(vid, pid, lead.rate, lead.channels, format, strict);
     if (session == nullptr) return 1;
 
-    Decoder current = start_decoder(paths[0], tracks[0], s16);
+    Decoder current = start_decoder(paths[0], tracks[0], format);
     g_child.store(current.pid, std::memory_order_relaxed);
     if (current.fp == nullptr) {
         std::fprintf(stderr, "could not start ffmpeg decoder\n");
@@ -687,7 +725,7 @@ static int play_files(const std::vector<const char *> &paths, uint16_t vid, uint
         Decoder next{};
         bool next_ok = true;
         if (i + 1 < paths.size()) {
-            next = start_decoder(paths[i + 1], tracks[i + 1], s16);
+            next = start_decoder(paths[i + 1], tracks[i + 1], format);
             g_child_next.store(next.pid, std::memory_order_relaxed);
             if (next.fp == nullptr) {
                 std::fprintf(stderr, "could not start ffmpeg for %s\n", paths[i + 1]);
@@ -701,7 +739,10 @@ static int play_files(const std::vector<const char *> &paths, uint16_t vid, uint
                 ? stream_dsd_from_file(session, current.fp, tracks[i], last)
                 : stream_from_file(session, current.fp, last);
 
-        reap_decoder(&current, &g_child);
+        if (!reap_decoder(&current, &g_child) && !g_stop.load(std::memory_order_relaxed)) {
+            std::fprintf(stderr, "decoder failed for %s\n", paths[i]);
+            rc = 1;
+        }
         if (!next_ok || rc != 0 || g_stop.load(std::memory_order_relaxed)) {
             if (!next_ok) rc = 1;
             reap_decoder(&next, &g_child_next);
@@ -727,6 +768,7 @@ static int cmd_play(int argc, char **argv) {
     uint32_t rate = 0;
     uint8_t channels = 0;
     ampdac_pcm_format format = AMPDAC_PCM_S16LE;
+    bool strict = false;
     uint16_t vid = 0;
     uint16_t pid = 0;
     ampdac_dsd_transport dsd_transport = AMPDAC_DSD_AUTO;
@@ -740,6 +782,7 @@ static int cmd_play(int argc, char **argv) {
         } else if (std::strcmp(argv[i], "--format") == 0 && i + 1 < argc) {
             ++i;
             if (std::strcmp(argv[i], "s16le") == 0) format = AMPDAC_PCM_S16LE;
+            else if (std::strcmp(argv[i], "s24le") == 0) format = AMPDAC_PCM_S24_3LE;
             else if (std::strcmp(argv[i], "s32le") == 0) format = AMPDAC_PCM_S32LE;
             else if (std::strcmp(argv[i], "f32le") == 0) format = AMPDAC_PCM_F32LE;
             else {
@@ -750,6 +793,8 @@ static int cmd_play(int argc, char **argv) {
             vid = parse_hex(argv[++i]);
         } else if (std::strcmp(argv[i], "--pid") == 0 && i + 1 < argc) {
             pid = parse_hex(argv[++i]);
+        } else if (std::strcmp(argv[i], "--strict") == 0) {
+            strict = true;
         } else if (std::strcmp(argv[i], "--dop") == 0) {
             dsd_transport = AMPDAC_DSD_DOP;
         } else if (std::strcmp(argv[i], "--native-dsd") == 0) {
@@ -769,7 +814,7 @@ static int cmd_play(int argc, char **argv) {
                          "Do not pass --rate/--channels (that would resample).\n");
             return 1;
         }
-        return play_files(paths, vid, pid, dsd_transport);
+        return play_files(paths, vid, pid, dsd_transport, strict);
     }
 
     if (rate == 0 || channels == 0) {
@@ -778,7 +823,7 @@ static int cmd_play(int argc, char **argv) {
     }
 
     std::signal(SIGINT, on_sigint);
-    ampdac_session *session = open_configured(vid, pid, rate, channels, format);
+    ampdac_session *session = open_configured(vid, pid, rate, channels, format, strict);
     if (session == nullptr) return 1;
     const int rc = stream_from_file(session, stdin, true);
     ampdac_close(session);
@@ -921,7 +966,7 @@ static int cmd_tone(int argc, char **argv) {
     if (ampdac_get_stats(session, &stats) == AMPDAC_OK) {
         print_stats(std::chrono::duration<double>(clock::now() - t0).count(), stats);
     }
-    drain_ring(session);
+    if (!rc && !g_stop.load(std::memory_order_relaxed)) rc = finish_stream(session);
     ampdac_close(session);
     return rc;
 }

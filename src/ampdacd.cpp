@@ -583,7 +583,7 @@ std::string ensure_dac_header(bool playback_active, ampdac_session *session,
 }
 
 std::string format_transport(const ampdac_negotiated &n, const ampdac_stream_stats &st,
-                             uint8_t source_bits) {
+                             uint8_t source_bits, const ampdac_integrity_stats &usb) {
     char line[192];
     std::string out;
     out += "transport: playing\n";
@@ -614,7 +614,12 @@ std::string format_transport(const ampdac_negotiated &n, const ampdac_stream_sta
                           n.sample_rate_hz, source_bits, n.channels);
         }
         out += line;
-        if (n.subslot_bytes == 3U) {
+        if (source_bits > n.valid_bits) {
+            std::snprintf(line, sizeof(line),
+                          "USB slot: %u bit, reduced from %u bit, rate unchanged\n",
+                          n.valid_bits, source_bits);
+            out += line;
+        } else if (n.subslot_bytes == 3U) {
             std::snprintf(line, sizeof(line),
                           "USB slot: 3 bytes packed, %u bit, source %u, rate unchanged\n",
                           n.valid_bits, source_bits);
@@ -628,11 +633,11 @@ std::string format_transport(const ampdac_negotiated &n, const ampdac_stream_sta
         line[0] = '\0';
     } else if (layout != nullptr) {
         std::snprintf(line, sizeof(line),
-                      "stream: PCM %u Hz, USB slot %u bit, %s\n",
+                      "stream: PCM %u Hz, F32 input, USB slot %u bit, %s\n",
                       n.sample_rate_hz, n.valid_bits, layout);
     } else {
         std::snprintf(line, sizeof(line),
-                      "stream: PCM %u Hz, USB slot %u bit, %u ch\n",
+                      "stream: PCM %u Hz, F32 input, USB slot %u bit, %u ch\n",
                       n.sample_rate_hz, n.valid_bits, n.channels);
     }
     if (line[0] != '\0') out += line;
@@ -686,14 +691,19 @@ std::string format_transport(const ampdac_negotiated &n, const ampdac_stream_sta
     std::snprintf(line, sizeof(line), "ring: %u/%u KB, %u%%\n", ring_kb, cap_kb, pct);
     out += line;
 
-    if (st.underrun_count == 0u) {
-        out += "losses: none\n";
-    } else {
-        std::snprintf(line, sizeof(line),
-                      "losses: %llu underruns, silence was sent to the DAC\n",
-                      static_cast<unsigned long long>(st.underrun_count));
-        out += line;
-    }
+    std::snprintf(line, sizeof(line),
+                  "losses: %llu underruns (%llu frames), %llu packet errors, %llu OUT errors\n",
+                  static_cast<unsigned long long>(st.underrun_count),
+                  static_cast<unsigned long long>(usb.underrun_frames),
+                  static_cast<unsigned long long>(usb.packet_errors),
+                  static_cast<unsigned long long>(usb.transfer_errors));
+    out += line;
+    std::snprintf(line, sizeof(line),
+                  "pending: %llu wire bytes, held: %llu frames, dropped: %llu wire bytes\n",
+                  static_cast<unsigned long long>(usb.pending_wire_bytes),
+                  static_cast<unsigned long long>(usb.held_frames),
+                  static_cast<unsigned long long>(usb.discarded_wire_bytes));
+    out += line;
     return out;
 }
 
@@ -708,9 +718,11 @@ std::string peek_transport() {
         if (live) {
             ampdac_negotiated neg{};
             ampdac_stream_stats stats{};
+            ampdac_integrity_stats usb{};
             if (ampdac_negotiated_format(g_pub_session, &neg) == AMPDAC_OK &&
-                ampdac_get_stats(g_pub_session, &stats) == AMPDAC_OK) {
-                stream = format_transport(neg, stats, g_pub_source_bits);
+                ampdac_get_stats(g_pub_session, &stats) == AMPDAC_OK &&
+                ampdac_get_integrity(g_pub_session, &usb) == AMPDAC_OK) {
+                stream = format_transport(neg, stats, g_pub_source_bits, usb);
             }
             /* Hold the publish lock so the session cannot close under describe. */
             out = ensure_dac_header(true, g_pub_session);
@@ -833,6 +845,8 @@ void serve(int fd) {
         }
 
         if (hdr.type == AMPDAC_IPC_CONFIGURE_PCM ||
+            hdr.type == AMPDAC_IPC_CONFIGURE_STRICT ||
+            hdr.type == AMPDAC_IPC_CONFIGURE_PCM_ONLY ||
             hdr.type == AMPDAC_IPC_CONFIGURE_DSD) {
             /* Track changes close the socket and open a new one while the
              * previous thread is still releasing USB. Wait for that owner
@@ -853,7 +867,7 @@ void serve(int fd) {
 
             uint16_t vid = 0;
             uint16_t pid = 0;
-            if (hdr.type == AMPDAC_IPC_CONFIGURE_PCM) {
+            if (hdr.type != AMPDAC_IPC_CONFIGURE_DSD) {
                 if (payload.size() != sizeof(ampdac_ipc_pcm)) {
                     if (!reply_status(fd, hdr.type, AMPDAC_ERR_INVALID, "bad PCM message")) break;
                     continue;
@@ -873,7 +887,9 @@ void serve(int fd) {
                 cfg.format = static_cast<ampdac_pcm_format>(msg.format);
                 cfg.volume = static_cast<float>(msg.volume_ppm) /
                         static_cast<float>(AMPDAC_IPC_VOLUME_UNITY);
-                const ampdac_status st = ampdac_configure_pcm(session, &cfg);
+                const auto policy = hdr.type == AMPDAC_IPC_CONFIGURE_STRICT ? AMPDAC_PCM_STRICT :
+                    hdr.type == AMPDAC_IPC_CONFIGURE_PCM_ONLY ? AMPDAC_PCM_ONLY : AMPDAC_PCM_COMPAT;
+                const ampdac_status st = ampdac_configure_pcm_ex(session, &cfg, policy);
                 if (st != AMPDAC_OK) {
                     const std::string err = ampdac_last_error();
                     release_session(session);
@@ -939,6 +955,20 @@ void serve(int fd) {
 
         if (!owner) {
             if (!reply_status(fd, hdr.type, AMPDAC_ERR_STATE, "configure the DAC first")) break;
+            continue;
+        }
+
+        if (hdr.type == AMPDAC_IPC_DRAIN) {
+            const auto st = ampdac_drain(session);
+            if (!reply_status(fd, hdr.type, st, st == AMPDAC_OK ? "" : ampdac_last_error())) break;
+            continue;
+        }
+        if (hdr.type == AMPDAC_IPC_INTEGRITY) {
+            ampdac_integrity_stats stats{};
+            const auto st = ampdac_get_integrity(session, &stats);
+            if (st != AMPDAC_OK) {
+                if (!reply_status(fd, hdr.type, st, "no stream")) break;
+            } else if (!reply_bytes(fd, hdr.type, st, &stats, sizeof(stats))) break;
             continue;
         }
 

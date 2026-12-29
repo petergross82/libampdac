@@ -25,7 +25,7 @@ constexpr uint8_t kUsbClassAudio          = 0x01U;
 constexpr uint8_t kUsbSubclassAudioControl = 0x01U;
 
 // ── SET_CUR control constants (UAC2 §5.2.1 / §5.2.5.1) ──────────────────────
-constexpr uint8_t  kRequestSetCur         = 0x01U;
+constexpr uint8_t  kRequestCur            = 0x01U;
 constexpr uint8_t  kRequestGetRange       = 0x02U;
 // wValue = CS_SAM_FREQ_CONTROL (0x01) in the high byte; channel 0 in the low.
 constexpr uint16_t kSampleFrequencyControl = 0x0100U;
@@ -80,12 +80,39 @@ int uac2_set_clock_sample_rate(
     return libusb_control_transfer(
             handle,
             kHostToClassInterface,
-            kRequestSetCur,
+            kRequestCur,
             kSampleFrequencyControl,
             index,
             data,
             sizeof(data),
             kControlTimeoutMs);
+}
+
+bool uac2_verify_clock_sample_rate(
+        libusb_device_handle *handle,
+        uint8_t control_interface,
+        uint8_t clock_source_id,
+        uint32_t expected_hz,
+        uint32_t &actual_hz) noexcept {
+    actual_hz = 0;
+    if (!handle || !clock_source_id || !expected_hz) return false;
+    const uint16_t index = (uint16_t(clock_source_id) << 8) | control_interface;
+    // Allow a transient old rate during PLL relock. Don't repeatedly probe
+    // a stalled control pipe or accept partially returned frequencies.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(kClockRetryDelayMs));
+        unsigned char data[4]{};
+        const int rc = libusb_control_transfer(handle, kDeviceToClassInterface,
+                kRequestCur, kSampleFrequencyControl, index, data, sizeof(data), kControlTimeoutMs);
+        if (rc != 4) {
+            actual_hz = 0;
+            return false;
+        }
+        actual_hz = uint32_t(data[0]) | (uint32_t(data[1]) << 8) |
+                    (uint32_t(data[2]) << 16) | (uint32_t(data[3]) << 24);
+        if (actual_hz == expected_hz) return true;
+    }
+    return false;
 }
 
 namespace {

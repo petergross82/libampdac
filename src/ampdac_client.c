@@ -156,9 +156,29 @@ ampdac_status ampdac_client_configure_pcm(ampdac_client *client,
                                           uint16_t vid,
                                           uint16_t pid,
                                           const ampdac_pcm_config *config) {
+    return ampdac_client_configure_pcm_ex(client, vid, pid, config, AMPDAC_PCM_COMPAT);
+}
+
+ampdac_status ampdac_client_configure_pcm_ex(ampdac_client *client,
+                                             uint16_t vid, uint16_t pid,
+                                             const ampdac_pcm_config *config,
+                                             ampdac_pcm_policy policy) {
     if (config == NULL) {
         set_client_error("configure_pcm: missing config");
         return AMPDAC_ERR_INVALID;
+    }
+    uint16_t type;
+    switch (policy) {
+        case AMPDAC_PCM_COMPAT: type = AMPDAC_IPC_CONFIGURE_PCM; break;
+        case AMPDAC_PCM_ONLY: type = AMPDAC_IPC_CONFIGURE_PCM_ONLY; break;
+        case AMPDAC_PCM_STRICT:
+            if (config->volume != 1.f || config->format == AMPDAC_PCM_F32LE) {
+                set_client_error("strict PCM requires unity gain and integer input");
+                return AMPDAC_ERR_FORMAT;
+            }
+            type = AMPDAC_IPC_CONFIGURE_STRICT;
+            break;
+        default: return AMPDAC_ERR_INVALID;
     }
     struct ampdac_ipc_pcm msg;
     memset(&msg, 0, sizeof(msg));
@@ -171,7 +191,7 @@ ampdac_status ampdac_client_configure_pcm(ampdac_client *client,
     if (volume < 0.f) volume = 0.f;
     if (volume > 1.f) volume = 1.f;
     msg.volume_ppm = (uint32_t)(volume * (float)AMPDAC_IPC_VOLUME_UNITY + 0.5f);
-    return rpc_empty(client, AMPDAC_IPC_CONFIGURE_PCM, &msg, sizeof(msg), NULL, 0, NULL);
+    return rpc_empty(client, type, &msg, sizeof(msg), NULL, 0, NULL);
 }
 
 ampdac_status ampdac_client_configure_dsd(ampdac_client *client,
@@ -198,6 +218,20 @@ ampdac_status ampdac_client_start(ampdac_client *client) {
 
 ampdac_status ampdac_client_drop(ampdac_client *client) {
     return rpc_empty(client, AMPDAC_IPC_DROP, NULL, 0, NULL, 0, NULL);
+}
+
+ampdac_status ampdac_client_drain(ampdac_client *client) {
+    return rpc_empty(client, AMPDAC_IPC_DRAIN, NULL, 0, NULL, 0, NULL);
+}
+
+ampdac_status ampdac_client_get_integrity(ampdac_client *client,
+                                          ampdac_integrity_stats *out) {
+    if (!out) return AMPDAC_ERR_INVALID;
+    uint32_t got = 0;
+    const ampdac_status st = rpc_empty(client, AMPDAC_IPC_INTEGRITY, NULL, 0,
+                                       out, sizeof(*out), &got);
+    if (st != AMPDAC_OK) return st;
+    return got == sizeof(*out) ? AMPDAC_OK : AMPDAC_ERR_IO;
 }
 
 int ampdac_client_write(ampdac_client *client, const void *pcm, size_t bytes) {

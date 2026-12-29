@@ -18,15 +18,16 @@ On a UAC2 DAC that publishes explicit feedback, the DAC crystal is the clock
 master. ampdacd counts the feedback endpoint and submits the next packets to
 match it. The file rate is not resampled. Gain on this path is unity.
 
-PCM uses the narrowest alternate whose advertised width can hold the file.
-The DAC declares that width as `bBitResolution` on each PCM alternate.
+For integer PCM the transport picks the narrowest usable alternate that can
+hold the input. It checks `bBitResolution`, slot size, channels and packet
+capacity, not the alternate number or the brand. No DAC profile is required.
 
 | Advertised PCM alternates | 16-bit file | 24-bit file | 32-bit file |
 | --- | --- | --- | --- |
 | 32, 24 and 16 | 16 | 24 | 32 |
 | 32 and 16, as on FiiO KA17 | 16 | 32 | 32 |
-| 32 and 24, Thesycon firmware (USB vendor ID 152a) | 24 | 24 | 24 |
-| one alternate | that alternate | that alternate | that alternate |
+| 32 and 24, as on SMSL DS20 | 24 | 24 | 32 |
+| 24 only | 24 | 24 | rejected in strict mode; 24 otherwise |
 
 When the chosen slot is wider than the file, the sample stays in the top of
 the slot and the padding bits stay zero. A 16-bit file on the 16-bit
@@ -75,25 +76,21 @@ could see. The clock trace was not.
 | File | Kernel on that DAC | libampdac |
 | --- | --- | --- |
 | 16-bit PCM, FiiO KA17 | 16-bit alternate | 16-bit alternate. Release 0.3.20 opened the 32-bit alternate and put the sample in the top of the slot |
-| 24-bit PCM, Thesycon firmware (USB vendor ID 152a) | 32-bit alternate. ALSA has no 24-bit format on that card, so the padding byte is part of the slot | 24-bit alternate, when the DAC advertises one |
+| 24-bit PCM, SMSL DS20 (`152a:85dd`) | 32-bit alternate. ALSA has no 24-bit format on that card, so the padding byte is part of the slot | 24-bit alternate |
 | Same file on moOde, kernel entry | On the kernel path, moOde's MPD configuration resamples to 96 kHz by default. libampdac bypasses that: the file rate reaches the DAC unchanged | (no change; format stays the file width) |
 
-Whether that alternate difference is audible depends on the DAC firmware.
-On Thesycon firmware the 32-bit alternate plays the low byte as audio; the
-24-bit alternate does not. The device does not have to be one SMSL model.
-These units enumerate with Thesycon's USB vendor ID `152a`. The product
-string is the brand the firmware was given (on the unit we measured it is
-"SMSL"), so the transport matches the vendor ID, not the name and not one
-product ID. Release 0.3.25 does not open that 32-bit alternate for PCM.
-Float has no integer width, and a 32-bit file would open it too; both are
-sent as 24-bit, which keeps the low byte zero. A DAC with any other vendor
-ID is unchanged, including FiiO KA17, which has no 24-bit alternate. DoP
-still uses the 32-bit alternate: the marker lives in that slot.
+On the SMSL DS20, MP3 playback in `yamusic-rs` had problems on the 32-bit
+alternate. The transport sees decoded samples, not the codec. For `152a:85dd`
+only, F32 input prefers the narrowest usable PCM width of at least 16 bits:
+on the tested unit, alt 2 (24 bits in four bytes), not alt 1 (32 bits).
+This also applies to other F32 sources. Other devices, including other
+products with VID `152a`, prefer 32 bits for F32. This replaces the old
+vendor-wide cap. Neither integer S32 nor DoP uses the float workaround.
 
 Release 0.3.25 writes the FiiO KA17 knob back before the first samples.
 The streaming alternate comes back at 0 dB, so the first exclusive open of
 a process was louder than the next one. If the unit still reports full
-scale, the level is −21 dB. K7 and Thesycon firmware are not written.
+scale, the level is −21 dB. This knob workaround is specific to `2972:0093`.
 
 Release 0.3.27 publishes that KA17 knob only once per process. A later
 open that still reads 0 dB does not park the stream again. While the host
@@ -108,13 +105,49 @@ system stream, and the player writes the Feature Unit.
 On moOde, a separate difference applies: the kernel path resamples to 96 kHz
 by default. libampdac does not, so the file rate reaches the DAC unchanged.
 
+## Strict PCM in source builds
+
+Run `build/ampdac-cli play --strict track.flac`. For ALSA, define
+`pcm.ampdac_strict { type ampdac strict true }` and select `ampdac_strict`
+without a `plug` wrapper. Use the new plugin and daemon together. In C use
+`ampdac_configure_pcm_ex(s, &cfg, AMPDAC_PCM_STRICT)` with `volume = 1.0f`.
+
+Strict mode accepts S16_LE, packed S24_3LE and S32_LE, not float. The DAC
+must declare sufficient resolution and the requested channel count on a
+high-speed or faster link with `bInterval=1` (125 µs). Wider slots use zero
+padding below the sample. Software gain, fades and DoP detection are disabled.
+Hardware volume and safe startup still apply.
+
+After activating the alternate, strict mode reads `GET_CUR` from the clock
+source that accepted `SET_CUR`. A missing, short or mismatched reply fails
+configuration before audio is submitted. The rate list from `probe` can be
+incomplete. This checks the reported setting, not jitter, the physical clock,
+or processing inside the player or DAC. For players sending F32, use the
+default compatibility endpoint instead of `ampdac_strict`.
+
+`ampdac_configure_pcm` retains compatibility mode, which can detect pre-framed
+stereo DoP at the start of a 176400/352800/705600 Hz stream. `AMPDAC_PCM_ONLY`
+disables detection but permits gain and fades on drop. For raw DSD use
+`ampdac_configure_dsd`.
+
+`ampdac_write` consumes whole PCM frames. Include any remainder in the next
+write. At the end of the last track, release hold, call `ampdac_drain` and
+check its result before `ampdac_close`. Do not drain between gapless tracks.
+Drain starts even a short stream and waits for USB OUT completion. It reports
+USB errors and, in strict mode, underruns. To reuse a drained session, call
+`ampdac_drop`; this discards queued audio but cannot recall submitted USB
+requests. `ampdac_get_integrity` reports cumulative host-side counters for
+the session. They are not measurements of the DAC's I²S output.
+
+Regression test without DAC playback: `ctest --test-dir build --output-on-failure`.
+
 ## DACs this was run on
 
 | DAC | Class | What played |
 | --- | --- | --- |
 | FiiO K7 | UAC2, asynchronous, explicit feedback | PCM up to 384 kHz / 32-bit, DSD up to DSD256. DSD512 and 768 kHz were left out: they were noisy, and the rate check does not accept DSD512 |
 | FiiO KA17 | UAC2, asynchronous, explicit feedback | PCM 44.1–768 kHz. Alternates: 32-bit, 16-bit, native DSD. DoP uses the 32-bit PCM alternate |
-| Thesycon firmware, USB vendor ID 152a (measured: 152a:85dd, product string "SMSL USB AUDIO") | UAC2, asynchronous, explicit feedback | 24-bit PCM, native DSD. The 32-bit PCM alternate is not opened |
+| SMSL DS20 (`152a:85dd`, "SMSL USB AUDIO") | UAC2, asynchronous, explicit feedback | 24-bit PCM, native DSD |
 | Texas Instruments PCM2706C | UAC1 | Not opened. An interface whose protocol is not `0x20` is skipped |
 
 ## What it does not do

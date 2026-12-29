@@ -41,6 +41,11 @@ enum ampdac_ipc_type {
     AMPDAC_IPC_DROP = 9,
     /** Any connection may ask. Does not take the DAC. Text reply. */
     AMPDAC_IPC_PEEK = 10,
+    AMPDAC_IPC_DRAIN = 11,
+    /* Separate opcodes: an old daemon must not silently fall back to compat. */
+    AMPDAC_IPC_CONFIGURE_STRICT = 12,
+    AMPDAC_IPC_CONFIGURE_PCM_ONLY = 13,
+    AMPDAC_IPC_INTEGRITY = 14,
 };
 
 struct ampdac_ipc_hdr {
@@ -113,6 +118,10 @@ ampdac_status ampdac_client_configure_pcm(ampdac_client *client,
                                           uint16_t vid,
                                           uint16_t pid,
                                           const ampdac_pcm_config *config);
+ampdac_status ampdac_client_configure_pcm_ex(ampdac_client *client,
+                                             uint16_t vid, uint16_t pid,
+                                             const ampdac_pcm_config *config,
+                                             ampdac_pcm_policy policy);
 
 ampdac_status ampdac_client_configure_dsd(ampdac_client *client,
                                           uint16_t vid,
@@ -123,6 +132,9 @@ ampdac_status ampdac_client_start(ampdac_client *client);
 
 /** Discard queued audio. The USB session stays open. */
 ampdac_status ampdac_client_drop(ampdac_client *client);
+ampdac_status ampdac_client_drain(ampdac_client *client);
+ampdac_status ampdac_client_get_integrity(ampdac_client *client,
+                                          ampdac_integrity_stats *out);
 
 int ampdac_client_write(ampdac_client *client, const void *pcm, size_t bytes);
 

@@ -6,6 +6,7 @@
  */
 
 #include "ampdac_ipc.h"
+#include "dsd_u32.h"
 
 #include <alsa/asoundlib.h>
 #include <alsa/pcm_external.h>
@@ -42,6 +43,7 @@ struct ampdac_pcm {
     /* Wire bytes of one ALSA frame. The open alternate sets the slot width.
      * One DSD_U32 frame becomes two DoP frames. */
     unsigned int wire_bpf;
+    int strict;
     int clock_on;
     int started;
     /* PortAudio (Audacity) will not start a stream that has no poll fd.
@@ -174,7 +176,8 @@ static int cb_hw_params(snd_pcm_ioplug_t *io, snd_pcm_hw_params_t *params) {
             else if (io->format == SND_PCM_FORMAT_S24_3LE) cfg.format = AMPDAC_PCM_S24_3LE;
             else if (io->format == SND_PCM_FORMAT_FLOAT_LE) cfg.format = AMPDAC_PCM_F32LE;
             else cfg.format = AMPDAC_PCM_S32LE;
-            st = ampdac_client_configure_pcm(pcm->client, pcm->vid, pcm->pid, &cfg);
+            st = ampdac_client_configure_pcm_ex(pcm->client, pcm->vid, pcm->pid, &cfg,
+                    pcm->strict ? AMPDAC_PCM_STRICT : AMPDAC_PCM_COMPAT);
         }
         /* The previous track's socket is still releasing USB. */
         if (st != AMPDAC_ERR_BUSY) break;
@@ -317,28 +320,6 @@ static snd_pcm_sframes_t cb_pointer(snd_pcm_ioplug_t *io) {
     return (snd_pcm_sframes_t)hw;
 }
 
-/* MPD's DSD_U32_LE puts the oldest DSD byte in the high byte of the
- * host word, so on little endian each channel arrives newest-first:
- * L3 L2 L1 L0 R3 R2 R1 R0, L0 being the oldest. FiiO raw DSD is the
- * kernel's DSD_U32_BE order: oldest byte first on the USB wire.
- * Rebuild byte-interleaved MSBF (L0 R0 L1 R1 …) for the daemon; its
- * formatter then emits L0 L1 L2 L3 R0 R1 R2 R3. */
-static void dsd_u32_to_byte_interleaved(const unsigned char *src,
-                                        unsigned char *dst,
-                                        snd_pcm_uframes_t frames) {
-    snd_pcm_uframes_t i;
-    for (i = 0; i < frames; ++i, src += 8, dst += 8) {
-        dst[0] = src[3];
-        dst[1] = src[7];
-        dst[2] = src[2];
-        dst[3] = src[6];
-        dst[4] = src[1];
-        dst[5] = src[5];
-        dst[6] = src[0];
-        dst[7] = src[4];
-    }
-}
-
 static snd_pcm_sframes_t cb_transfer(snd_pcm_ioplug_t *io,
                                      const snd_pcm_channel_area_t *areas,
                                      snd_pcm_uframes_t offset,
@@ -361,17 +342,13 @@ static snd_pcm_sframes_t cb_transfer(snd_pcm_ioplug_t *io,
         return -EINVAL;
     }
     const char *src = base + offset * bpf;
-    /* Native DSD only. DoP keeps the ALSA bytes: the daemon reads them
-     * as raw DSD and inserts markers itself. wire_bpf doubles for DoP. */
-    const int native_dsd = io->format == SND_PCM_FORMAT_DSD_U32_LE &&
-            pcm->wire_bpf == bpf;
     size_t left = (size_t)size * bpf;
     size_t done = 0;
     unsigned char dsd_tmp[8 * 256];
     while (left > 0) {
         const char *chunk = src + done;
         size_t chunk_len = left;
-        if (native_dsd) {
+        if (io->format == SND_PCM_FORMAT_DSD_U32_LE) {
             const size_t max_bytes = sizeof dsd_tmp;
             if (chunk_len > max_bytes) chunk_len = max_bytes;
             chunk_len -= chunk_len % 8u;
@@ -406,15 +383,13 @@ static snd_pcm_sframes_t cb_transfer(snd_pcm_ioplug_t *io,
 
 static int cb_drain(snd_pcm_ioplug_t *io) {
     struct ampdac_pcm *pcm = io->private_data;
-    const unsigned int bpf = frame_bytes(io);
-    if (pcm->client == NULL || bpf == 0) return 0;
-    for (int i = 0; i < 50; ++i) {
-        ampdac_stream_stats stats;
-        memset(&stats, 0, sizeof(stats));
-        if (ampdac_client_get_stats(pcm->client, &stats) != AMPDAC_OK) break;
-        if (stats.ring_bytes < bpf * 64u) break;
-        usleep(20000);
+    if (pcm->client == NULL || !pcm->started) return 0;
+    const ampdac_status st = ampdac_client_drain(pcm->client);
+    if (st != AMPDAC_OK) {
+        SNDERR("ampdac: drain: %s", ampdac_client_last_error());
+        return st == AMPDAC_ERR_TIMEOUT ? -ETIMEDOUT : -EIO;
     }
+    pcm->played = pcm->written;
     return 0;
 }
 
@@ -435,7 +410,7 @@ static const snd_pcm_ioplug_callback_t k_callbacks = {
 
 static int ampdac_pcm_open(snd_pcm_t **pcmp, const char *name,
                            snd_pcm_stream_t stream, int mode,
-                           const char *socket_path, uint16_t vid, uint16_t pid) {
+                           const char *socket_path, uint16_t vid, uint16_t pid, int strict) {
     if (stream != SND_PCM_STREAM_PLAYBACK) return -EINVAL;
 
     struct ampdac_pcm *pcm = calloc(1, sizeof(*pcm));
@@ -445,6 +420,7 @@ static int ampdac_pcm_open(snd_pcm_t **pcmp, const char *name,
     }
     pcm->vid = vid;
     pcm->pid = pid;
+    pcm->strict = strict;
     pcm->timer_fd = -1;
     pcm->io.version = SND_PCM_IOPLUG_VERSION;
     pcm->io.name = "ampdac";
@@ -470,8 +446,8 @@ static int ampdac_pcm_open(snd_pcm_t **pcmp, const char *name,
         SND_PCM_FORMAT_S16_LE,
         SND_PCM_FORMAT_S24_3LE,
         SND_PCM_FORMAT_S32_LE,
-        SND_PCM_FORMAT_FLOAT_LE,
         SND_PCM_FORMAT_DSD_U32_LE,
+        SND_PCM_FORMAT_FLOAT_LE,
     };
     static const unsigned int rates[] = {
         44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000, 705600, 768000,
@@ -479,7 +455,7 @@ static int ampdac_pcm_open(snd_pcm_t **pcmp, const char *name,
 
     err = snd_pcm_ioplug_set_param_list(&pcm->io, SND_PCM_IOPLUG_HW_ACCESS, 2, accesses);
     if (err < 0) goto fail;
-    err = snd_pcm_ioplug_set_param_list(&pcm->io, SND_PCM_IOPLUG_HW_FORMAT, 5, formats);
+    err = snd_pcm_ioplug_set_param_list(&pcm->io, SND_PCM_IOPLUG_HW_FORMAT, strict ? 4 : 5, formats);
     if (err < 0) goto fail;
     err = snd_pcm_ioplug_set_param_list(&pcm->io, SND_PCM_IOPLUG_HW_RATE, 10, rates);
     if (err < 0) goto fail;
@@ -508,6 +484,7 @@ SND_PCM_PLUGIN_DEFINE_FUNC(ampdac) {
     const char *socket_path = NULL;
     long vid = 0;
     long pid = 0;
+    int strict = 0;
     snd_config_iterator_t i, next;
 
     snd_config_for_each(i, next, conf) {
@@ -525,6 +502,11 @@ SND_PCM_PLUGIN_DEFINE_FUNC(ampdac) {
             }
             continue;
         }
+        if (strcmp(id, "strict") == 0) {
+            strict = snd_config_get_bool(n);
+            if (strict < 0) return -EINVAL;
+            continue;
+        }
         if (strcmp(id, "vid") == 0) {
             if (snd_config_get_integer(n, &vid) < 0) return -EINVAL;
             continue;
@@ -539,7 +521,7 @@ SND_PCM_PLUGIN_DEFINE_FUNC(ampdac) {
 
     (void)root;
     return ampdac_pcm_open(pcmp, name, stream, mode, socket_path,
-                           (uint16_t)vid, (uint16_t)pid);
+                           (uint16_t)vid, (uint16_t)pid, strict);
 }
 
 SND_PCM_PLUGIN_SYMBOL(ampdac);
