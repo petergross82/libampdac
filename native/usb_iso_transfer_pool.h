@@ -572,14 +572,15 @@ public:
         return cfg_.feedback_endpoint_address != 0;
     }
 
-    /** Last accepted explicit-feedback value, or 0 before the first valid IN. */
+    /** Last accepted explicit feedback, or 0 while sizing at the nominal rate. */
     [[nodiscard]] uint32_t current_feedback_q16_16() const noexcept {
         return feedback_q16_16_.load(std::memory_order_relaxed);
     }
 
     /**
      * Decodes one explicit-feedback ISO IN payload (3- or 4-byte USB audio
-     * feedback). Rejects values outside ±12.5% of the nominal Q16.16 rate.
+     * feedback). Acquire near nominal before applying the wider ±12.5%
+     * tracking window. Missing or invalid IN packets break acquisition.
      */
     void accept_feedback_bytes(const uint8_t *data, int length) noexcept;
 
@@ -824,10 +825,8 @@ private:
     /// Bresenham phase accumulator for fractional-sample-rate packet sizing.
     ///
     /// Holds the running fractional remainder (always in [0, USB_HS_UFRAMES_PER_SEC))
-    /// across all microframe packets submitted by this pool.  Modified exclusively by
-    /// compute_next_transfer_lengths(), which is called only from allocate() (before any
-    /// submission) and from iso_transfer_callback (on the single libusb event thread).
-    /// No atomic needed — both call sites are serialised.
+    /// during nominal scheduling. Only the OUT scheduler touches either phase:
+    /// first during allocation and priming, then on the libusb event thread.
     uint32_t                           fractional_accumulator_ = 0U;
 
     /// Count of audio OUT slots at the front of transfers_/slots_. Feedback IN
@@ -838,9 +837,11 @@ private:
     /// 0 means "none yet — size packets with Bresenham against SOF".
     std::atomic<uint32_t>              feedback_q16_16_{0};
 
-    /// Fractional Q16.16 remainder for feedback-driven packet sizes. Touched
-    /// only on the libusb event thread (same as fractional_accumulator_).
+    /// Fractional Q16.16 remainder for feedback-driven packet sizes.
     uint32_t                           feedback_phase_ = 0;
+
+    /// Consecutive near-nominal reports, owned by the feedback callback.
+    unsigned                           feedback_startup_count_ = 0;
 
     /// Shift that brings this DAC's feedback word into Q16.16 samples/µframe.
     /// Learned from the first in-range word, same rule as snd-usb-audio.

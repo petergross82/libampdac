@@ -265,7 +265,7 @@ ampdac_status ampdac_drain(ampdac_session *session);
 
 typedef struct ampdac_stream_stats {
     uint64_t underrun_count;
-    /** 0 until the first valid explicit-feedback IN packet. */
+    /** 0 while using nominal packet sizing, before feedback is acquired. */
     uint32_t feedback_q16_16;
     uint32_t ring_bytes;
     uint32_t ring_capacity;

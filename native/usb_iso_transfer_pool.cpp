@@ -55,6 +55,14 @@ bool iso_output_hold_active() noexcept {
 /// 8 microframes/ms × 1000 ms/s = 8000 µframes/sec.
 static constexpr uint32_t USB_HS_UFRAMES_PER_SEC = 8'000U;
 
+// A DAC can acknowledge 44.1 kHz yet report 48 kHz on feedback IN for
+// tens of milliseconds, then ramp through values just below that. The
+// tracking window admits both clock families, so acquire only from three
+// consecutive reports within 0.2% of nominal: far wider than a normal
+// crystal tolerance, but clear of the observed settling ramp.
+static constexpr unsigned kFeedbackAcquireReports = 3;
+static constexpr unsigned kFeedbackAcquirePermille = 2;
+
 /// Payload buffer alignment in bytes.
 /// 64 bytes matches the ARM64 L1 cache line size and is a conservative lower
 /// bound for DMA alignment requirements on Android SoCs.
@@ -160,9 +168,13 @@ uint32_t IsoTransferPool::compute_next_transfer_lengths(
     const uint32_t bpf = cfg_.bytes_per_audio_frame;
     const uint32_t fb  = feedback_q16_16_.load(std::memory_order_relaxed);
 
-    // Async explicit feedback: the DAC is the clock master. Packet sizes must
-    // follow its Q16.16 samples-per-µframe, not the host SOF / Bresenham grid.
+    // Once feedback is acquired the DAC controls packet sizes. Carry the
+    // nominal scheduler's fractional frame into Q16.16 exactly once.
     if (cfg_.feedback_endpoint_address != 0U && fb != 0U) {
+        if (fractional_accumulator_ != 0U) {
+            feedback_phase_ = (fractional_accumulator_ << 16U) / USB_HS_UFRAMES_PER_SEC;
+            fractional_accumulator_ = 0U;
+        }
         if (__builtin_expect(P > kMaxBresPackets, 0)) {
             const uint32_t uniform = bytes_per_uframe_;
             for (uint32_t p = 0; p < P && p < kMaxBresPackets; ++p) {
@@ -211,7 +223,10 @@ uint32_t IsoTransferPool::compute_next_transfer_lengths(
 
 void IsoTransferPool::accept_feedback_bytes(const uint8_t *data, int length) noexcept
 {
-    if (data == nullptr || length < 3) return;
+    if (data == nullptr || (length != 3 && length != 4)) {
+        feedback_startup_count_ = 0;
+        return;
+    }
 
     uint32_t raw = static_cast<uint32_t>(data[0]) |
                    (static_cast<uint32_t>(data[1]) << 8U) |
@@ -224,7 +239,10 @@ void IsoTransferPool::accept_feedback_bytes(const uint8_t *data, int length) noe
     } else {
         raw &= 0x00FFFFFFU;
     }
-    if (raw == 0U) return;
+    if (raw == 0U) {
+        feedback_startup_count_ = 0;
+        return;
+    }
 
     const uint32_t nominal = static_cast<uint32_t>(
             (static_cast<uint64_t>(cfg_.sample_rate_hz) << 16U) /
@@ -266,6 +284,7 @@ void IsoTransferPool::accept_feedback_bytes(const uint8_t *data, int length) noe
         feedback_shift_valid_ = false;
     }
     if (q1616 == 0U) {
+        feedback_startup_count_ = 0;
         // Feedback IN completes every bInterval. Log the first rejects and
         // any change of the raw word, not every packet.
         static std::atomic<uint32_t> reject_count{0};
@@ -280,7 +299,17 @@ void IsoTransferPool::accept_feedback_bytes(const uint8_t *data, int length) noe
         return;
     }
     const uint32_t previous = feedback_q16_16_.load(std::memory_order_relaxed);
-    if (previous != 0U) {
+    if (previous == 0U) {
+        // Do not seed the slew limiter with stale feedback. Keep sending
+        // real PCM at the requested rate while the device settles, without
+        // a fixed sleep, silence, or any change to the client's samples.
+        const uint32_t tolerance = nominal * kFeedbackAcquirePermille / 1000U;
+        if (q1616 < nominal - tolerance || q1616 > nominal + tolerance) {
+            feedback_startup_count_ = 0;
+            return;
+        }
+        if (++feedback_startup_count_ < kFeedbackAcquireReports) return;
+    } else {
         /* A one-step jump of a whole sample is a tick. Track the DAC, but
          * don't let one noisy feedback word resize the next microframe. */
         int32_t delta = static_cast<int32_t>(q1616) - static_cast<int32_t>(previous);
@@ -326,6 +355,8 @@ static void iso_feedback_callback(libusb_transfer *transfer)
         if (pkt.status == LIBUSB_TRANSFER_COMPLETED && pkt.actual_length > 0) {
             slot->pool->accept_feedback_bytes(
                     transfer->buffer, static_cast<int>(pkt.actual_length));
+        } else {
+            slot->pool->accept_feedback_bytes(nullptr, 0);
         }
         slot->consecutive_errors = 0;
     } else if (transfer->status == LIBUSB_TRANSFER_STALL ||
@@ -335,6 +366,7 @@ static void iso_feedback_callback(libusb_transfer *transfer)
         slot->in_flight.store(false, std::memory_order_release);
         return;
     } else if (transfer->status != LIBUSB_TRANSFER_CANCELLED) {
+        slot->pool->accept_feedback_bytes(nullptr, 0);
         ++slot->consecutive_errors;
         if (slot->consecutive_errors >= TransferSlot::MAX_CONSECUTIVE_ERRORS) {
             slot->shutdown.store(true, std::memory_order_release);

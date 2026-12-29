@@ -207,9 +207,89 @@ struct Stream {
     }
 };
 
+static void startup_feedback_test() {
+    // Feed the same Q16.16 words observed on DS20 to the real scheduler.
+    // One transfer covers eight high-speed microframes (1 ms).
+    for (unsigned scale : {1U, 2U}) {
+        Stream t(44100 * scale, 4);
+        auto &pool = t.pool();
+        auto report = [&](uint32_t word, int bytes = 4) {
+            const uint8_t b[]{uint8_t(word), uint8_t(word >> 8), uint8_t(word >> 16),
+                              uint8_t(word >> 24)};
+            pool.accept_feedback_bytes(b, bytes);
+        };
+        auto schedule = [&] {
+            uint32_t sizes[8]{};
+            const auto total = pool.compute_next_transfer_lengths(sizes);
+            for (auto bytes : sizes) {
+                const unsigned low = 44100 * scale / 8000;
+                CHECK(bytes == low * 8 || bytes == (low + 1) * 8);
+            }
+            return total / 8;
+        };
+        const uint32_t near = 0x58330 * scale;
+        const uint32_t stale = 0x60000 * scale;
+        unsigned frames = 0;
+        for (int ms = 0; ms < 100; ++ms) {
+            report(ms < 84 ? stale : 0x5a4d0 * scale);
+            CHECK(pool.current_feedback_q16_16() == 0);
+            frames += schedule();
+            if (ms == 15) CHECK(frames == 44100 * scale * 16 / 1000 ||
+                                frames == 44100 * scale * 16 / 1000 + 1);
+        }
+        CHECK(frames == 4410 * scale);
+        // 0x59078 is the 44.5 kHz ramp value seen after the stale 48 kHz
+        // reports: inside the old 1% window, outside the 0.2% acquire window.
+        for (uint32_t interruption : {stale, 0U, 0x70000U * scale, 0x59078U * scale}) {
+            report(near);
+            report(near);
+            CHECK(!pool.current_feedback_q16_16());
+            report(interruption);
+            CHECK(!pool.current_feedback_q16_16());
+        }
+        report(near);
+        report(near);
+        report(near, 2);
+        report(near, 3);
+        report(near);
+        CHECK(!pool.current_feedback_q16_16());
+        report(near + 8);
+        CHECK(pool.current_feedback_q16_16() == near + 8);
+        schedule();
+        // Once acquired, preserve ordinary drift tracking and the slew limit.
+        report(near);
+        CHECK(pool.current_feedback_q16_16() == near);
+        report(stale);
+        const uint32_t nominal = uint32_t((uint64_t(44100 * scale) << 16) / 8000);
+        CHECK(pool.current_feedback_q16_16() == near + nominal / 32);
+    }
+    {
+        Stream t(44100, 4);
+        auto &pool = t.pool();
+        uint32_t lengths[8]{};
+        // Allocation accounts for 16 ms. At 19 ms the remainder is 0.9
+        // frames. The first feedback-driven ms must carry the extra frame.
+        for (int i=0; i<3; ++i) pool.compute_next_transfer_lengths(lengths);
+        const uint8_t good[]{0x38,0x83,0x05,0x00};
+        for (int i=0; i<3; ++i) pool.accept_feedback_bytes(good,4);
+        CHECK(pool.compute_next_transfer_lengths(lengths) == 45 * 8);
+        CHECK(pool.compute_next_transfer_lengths(lengths) == 44 * 8);
+    }
+    {
+        Stream t(48000, 4);
+        const uint8_t stale[]{0x30,0x83,0x05,0x00};
+        const uint8_t good[]{0,0,6,0};
+        for (int i=0; i<10; ++i) t.pool().accept_feedback_bytes(stale,4);
+        CHECK(!t.pool().current_feedback_q16_16());
+        for (int i=0; i<3; ++i) t.pool().accept_feedback_bytes(good,4);
+        CHECK(t.pool().current_feedback_q16_16() == 0x60000);
+    }
+}
+
 int main() {
     selection_test();
     clock_test();
+    startup_feedback_test();
     {
         // DS20 F32 via the 24-in-32 alternate: the low byte is padding.
         Stream t(44100, 4, false);

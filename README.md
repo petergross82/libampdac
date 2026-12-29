@@ -18,6 +18,13 @@ On a UAC2 DAC that publishes explicit feedback, the DAC crystal is the clock
 master. ampdacd counts the feedback endpoint and submits the next packets to
 match it. The file rate is not resampled. Gain on this path is unity.
 
+At startup some DACs report a different rate on the feedback endpoint even
+after acknowledging the requested clock setting. The transport sizes packets
+at the requested rate until three consecutive feedback reports are within
+0.2% of nominal, then follows the DAC without resetting the fractional frame
+position. This adds no fixed delay or silence. If feedback never qualifies,
+packet sizing stays nominal and `ampdac show transport` reports the wait.
+
 For integer PCM the transport picks the narrowest usable alternate that can
 hold the input. It checks `bBitResolution`, slot size, channels and packet
 capacity, not the alternate number or the brand. No DAC profile is required.

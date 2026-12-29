@@ -659,7 +659,7 @@ std::string format_transport(const ampdac_negotiated &n, const ampdac_stream_sta
 
     if (n.sync == AMPDAC_SYNC_ASYNC && n.feedback == AMPDAC_FEEDBACK_EXPLICIT) {
         if (st.feedback_q16_16 == 0u) {
-            out += "clock: DAC master, feedback not received yet\n";
+            out += "clock: DAC master, waiting for stable feedback, nominal packet sizes\n";
         } else {
             const double hz = static_cast<double>(st.feedback_q16_16) / 65536.0 * 8000.0;
             if (n.sample_rate_hz > 0u) {
