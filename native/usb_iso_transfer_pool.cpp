@@ -8,6 +8,8 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "usb_iso_transfer_pool.h"
+#include "pcm_fade.h"
+#include <thread>
 #include "dop_formatter.h"
 #include "dsd_wire_mode.h"
 #include "spsc_ring_buffer.h"
@@ -52,6 +54,14 @@ bool iso_output_hold_active() noexcept {
 /// USB 2.0 High-Speed microframes per second.
 /// 8 microframes/ms × 1000 ms/s = 8000 µframes/sec.
 static constexpr uint32_t USB_HS_UFRAMES_PER_SEC = 8'000U;
+
+// A DAC can acknowledge 44.1 kHz yet report 48 kHz on feedback IN for
+// tens of milliseconds, then ramp through values just below that. The
+// tracking window admits both clock families, so acquire only from three
+// consecutive reports within 0.2% of nominal: far wider than a normal
+// crystal tolerance, but clear of the observed settling ramp.
+static constexpr unsigned kFeedbackAcquireReports = 3;
+static constexpr unsigned kFeedbackAcquirePermille = 2;
 
 /// Payload buffer alignment in bytes.
 /// 64 bytes matches the ARM64 L1 cache line size and is a conservative lower
@@ -158,9 +168,13 @@ uint32_t IsoTransferPool::compute_next_transfer_lengths(
     const uint32_t bpf = cfg_.bytes_per_audio_frame;
     const uint32_t fb  = feedback_q16_16_.load(std::memory_order_relaxed);
 
-    // Async explicit feedback: the DAC is the clock master. Packet sizes must
-    // follow its Q16.16 samples-per-µframe, not the host SOF / Bresenham grid.
+    // Once feedback is acquired the DAC controls packet sizes. Carry the
+    // nominal scheduler's fractional frame into Q16.16 exactly once.
     if (cfg_.feedback_endpoint_address != 0U && fb != 0U) {
+        if (fractional_accumulator_ != 0U) {
+            feedback_phase_ = (fractional_accumulator_ << 16U) / USB_HS_UFRAMES_PER_SEC;
+            fractional_accumulator_ = 0U;
+        }
         if (__builtin_expect(P > kMaxBresPackets, 0)) {
             const uint32_t uniform = bytes_per_uframe_;
             for (uint32_t p = 0; p < P && p < kMaxBresPackets; ++p) {
@@ -209,7 +223,10 @@ uint32_t IsoTransferPool::compute_next_transfer_lengths(
 
 void IsoTransferPool::accept_feedback_bytes(const uint8_t *data, int length) noexcept
 {
-    if (data == nullptr || length < 3) return;
+    if (data == nullptr || (length != 3 && length != 4)) {
+        feedback_startup_count_ = 0;
+        return;
+    }
 
     uint32_t raw = static_cast<uint32_t>(data[0]) |
                    (static_cast<uint32_t>(data[1]) << 8U) |
@@ -222,7 +239,10 @@ void IsoTransferPool::accept_feedback_bytes(const uint8_t *data, int length) noe
     } else {
         raw &= 0x00FFFFFFU;
     }
-    if (raw == 0U) return;
+    if (raw == 0U) {
+        feedback_startup_count_ = 0;
+        return;
+    }
 
     const uint32_t nominal = static_cast<uint32_t>(
             (static_cast<uint64_t>(cfg_.sample_rate_hz) << 16U) /
@@ -264,6 +284,7 @@ void IsoTransferPool::accept_feedback_bytes(const uint8_t *data, int length) noe
         feedback_shift_valid_ = false;
     }
     if (q1616 == 0U) {
+        feedback_startup_count_ = 0;
         // Feedback IN completes every bInterval. Log the first rejects and
         // any change of the raw word, not every packet.
         static std::atomic<uint32_t> reject_count{0};
@@ -278,7 +299,17 @@ void IsoTransferPool::accept_feedback_bytes(const uint8_t *data, int length) noe
         return;
     }
     const uint32_t previous = feedback_q16_16_.load(std::memory_order_relaxed);
-    if (previous != 0U) {
+    if (previous == 0U) {
+        // Do not seed the slew limiter with stale feedback. Keep sending
+        // real PCM at the requested rate while the device settles, without
+        // a fixed sleep, silence, or any change to the client's samples.
+        const uint32_t tolerance = nominal * kFeedbackAcquirePermille / 1000U;
+        if (q1616 < nominal - tolerance || q1616 > nominal + tolerance) {
+            feedback_startup_count_ = 0;
+            return;
+        }
+        if (++feedback_startup_count_ < kFeedbackAcquireReports) return;
+    } else {
         /* A one-step jump of a whole sample is a tick. Track the DAC, but
          * don't let one noisy feedback word resize the next microframe. */
         int32_t delta = static_cast<int32_t>(q1616) - static_cast<int32_t>(previous);
@@ -324,6 +355,8 @@ static void iso_feedback_callback(libusb_transfer *transfer)
         if (pkt.status == LIBUSB_TRANSFER_COMPLETED && pkt.actual_length > 0) {
             slot->pool->accept_feedback_bytes(
                     transfer->buffer, static_cast<int>(pkt.actual_length));
+        } else {
+            slot->pool->accept_feedback_bytes(nullptr, 0);
         }
         slot->consecutive_errors = 0;
     } else if (transfer->status == LIBUSB_TRANSFER_STALL ||
@@ -333,6 +366,7 @@ static void iso_feedback_callback(libusb_transfer *transfer)
         slot->in_flight.store(false, std::memory_order_release);
         return;
     } else if (transfer->status != LIBUSB_TRANSFER_CANCELLED) {
+        slot->pool->accept_feedback_bytes(nullptr, 0);
         ++slot->consecutive_errors;
         if (slot->consecutive_errors >= TransferSlot::MAX_CONSECUTIVE_ERRORS) {
             slot->shutdown.store(true, std::memory_order_release);
@@ -451,12 +485,10 @@ static inline uint32_t walk_iso_packets(const libusb_transfer *transfer,
     for (int p = 0; p < transfer->num_iso_packets; ++p) {
         const libusb_iso_packet_descriptor &desc = transfer->iso_packet_desc[p];
 
-        if (desc.status != LIBUSB_TRANSFER_COMPLETED) {
+        if (desc.status != LIBUSB_TRANSFER_COMPLETED || desc.actual_length != desc.length) {
             ++error_packets;
         }
-        // Short-packet check: actual_length < desc.length is valid for
-        // fractional-rate audio; no action needed here — the buffer is about
-        // to be zero-filled regardless.
+        // For OUT, length already includes the fractional frame schedule.
 
         // Advance past this packet's allocated slice.
         // pkt_base + desc.length must not exceed buf_end.
@@ -538,8 +570,8 @@ void iso_transfer_callback(libusb_transfer *transfer)
     const Triage action = triage_transfer_status(transfer->status);
 
     if (action == Triage::DrainOnly) {
-        // Planned cancellation during teardown — expected, not an error.
-        // Log at INFO; this fires at most N times (pool_size) during shutdown.
+        slot->pool->fail_transfer();
+        // Planned cancellations already returned at the shutdown guard.
         __android_log_print(ANDROID_LOG_INFO, POOL_TAG,
                             "slot[%u] CANCELLED", slot->index);
         slot->in_flight.store(false, std::memory_order_release);
@@ -547,6 +579,7 @@ void iso_transfer_callback(libusb_transfer *transfer)
     }
 
     if (action == Triage::Shutdown) {
+        slot->pool->fail_transfer();
         // Fatal condition: STALL, NO_DEVICE, or OVERFLOW.
         // Log at ERROR; fires at most once per slot before shutdown silences it.
         __android_log_print(ANDROID_LOG_ERROR, POOL_TAG,
@@ -603,6 +636,8 @@ void iso_transfer_callback(libusb_transfer *transfer)
         transfer->buffer + static_cast<ptrdiff_t>(transfer->length);
 
     const uint32_t packet_errors = walk_iso_packets(transfer, buf_end);
+    slot->pool->complete_output(*slot, transfer->status == LIBUSB_TRANSFER_COMPLETED,
+                                packet_errors);
 
     // ── 4. Consecutive error accounting ──────────────────────────────────────
     // COMPLETED with zero packet errors resets the counter (healthy stream).
@@ -682,83 +717,10 @@ void iso_transfer_callback(libusb_transfer *transfer)
     //      would leave the next URB starting mid-frame, and Left/Right stay
     //      swapped for the rest of the track. Packed 24-bit stereo is 6 bytes,
     //      which does not divide a power-of-two ring, so this tail is real.
-    //   2. Pad the remainder from the frame boundary, repeating the last frame.
-    //   3. Increment the underrun counter for out-of-band monitoring.
+    //   2. Pad from a frame boundary; compatibility PCM may repeat up to 1 ms.
+    //   3. Count gaps separately from intentional hold, drop or EOF padding.
 
-    // Reinterpret libusb's unsigned char* as uint8_t* for pop().
-    // uint8_t is guaranteed to be unsigned char on all Android/ARM targets.
-    auto *const buf8     = reinterpret_cast<uint8_t *>(transfer->buffer);
-    const auto  required = static_cast<std::size_t>(new_total);  // Bresenham-exact
-
-    SpscRingBuffer *const ring = slot->pool->ring_buffer();
-    const bool held = iso_output_hold_active();
-
-    if (held) {
-        if (slot->pool->idle_is_dop()) {
-            slot->pool->fill_gap(buf8, 0, required);
-        } else {
-            slot->pool->fill_idle(buf8, required);
-        }
-    } else if (slot->pool->render_pcm_fade(buf8, required)) {
-        /* Track change: finish the ramp before taking any new samples. */
-    } else if (__builtin_expect(ring != nullptr, 1)) {
-        // ── Fast path: ring has a full transfer's worth of decoded audio ──────
-        if (!ring->pop(buf8, required)) {
-            // ── Underrun path ─────────────────────────────────────────────────
-            // The ring could not satisfy a full `required`-byte pop.  Determine
-            // how many bytes are actually available right now.
-            //
-            // Cap at `required`: ring->size() may return > required if the
-            // producer pushed data between the failed pop() and this size() call.
-            // Writing more than `required` bytes into the transfer buffer is a
-            // memory safety violation; the cap makes the partial pop safe.
-            const uint32_t bpf = slot->pool->config().bytes_per_audio_frame;
-            std::size_t partial = std::min(ring->size(), required);
-            if (bpf > 1U) partial -= partial % bpf;
-
-            if (partial > 0) {
-                // Whole frames only. The leftover bytes stay at the read head.
-                ring->pop(buf8, partial);
-            }
-            // Pad whatever the ring could not supply. DoP padding continues
-            // the marker already in this buffer.
-            slot->pool->fill_gap(buf8, partial, required);
-
-            // Signal the monitoring layer.  relaxed ordering is correct: this
-            // counter has no happens-before relationship with audio data.
-            slot->pool->increment_underrun_count();
-
-            // Diagnostic: log underruns at a reduced rate (every 500th) to
-            // avoid log spam on the hot callback path.
-            const uint64_t underrun_cnt = slot->pool->underrun_count();
-            if ((underrun_cnt % 500) == 1) {
-                __android_log_print(ANDROID_LOG_WARN, POOL_TAG,
-                                    "iso_callback: underrun #%llu — "
-                                    "ring empty or short; %zu B silence-padded "
-                                    "(slot=%u, required=%zu B)",
-                                    static_cast<unsigned long long>(underrun_cnt),
-                                    required - (partial > 0 ? partial : 0),
-                                    slot->index,
-                                    required);
-            }
-        }
-        // On successful pop(): buf8 holds exactly `required` bytes of
-        // decoded PCM / DoP audio, DMA-ready for the USB host controller.
-    } else {
-        // Ring not yet attached. DoP silence has to keep the marker the
-        // stream was already using; a pattern that restarts at 0x05 unlocks
-        // the DAC when the previous frame ended on 0xFA.
-        if (slot->pool->idle_is_dop()) {
-            slot->pool->fill_gap(buf8, 0, required);
-        } else {
-            slot->pool->fill_idle(buf8, required);
-        }
-    }
-    if (!held || slot->pool->idle_is_dop()) {
-        slot->pool->observe_dop_pcm(buf8, required);
-        slot->pool->restamp_dop(buf8, required);
-    }
-    if (!held) slot->pool->note_pcm_tail(buf8, required);
+    slot->pool->fill_output(*slot, transfer->buffer, new_total);
 
     // ── 7. Apply Bresenham packet lengths to the transfer descriptor ──────────
     //
@@ -787,6 +749,7 @@ void iso_transfer_callback(libusb_transfer *transfer)
     const int submit_ret = libusb_submit_transfer(transfer);
 
     if (__builtin_expect(submit_ret != LIBUSB_SUCCESS, 0)) {
+        slot->pool->fail_transfer();
         // Submit failure here means the device was removed between the triage
         // check and the submit call (race window ~200 ns), or the libusb
         // context is being shut down.  Either way, shut down this slot.
@@ -1220,49 +1183,44 @@ bool IsoTransferPool::allocate(libusb_device_handle *handle, std::string *error_
 // IsoTransferPool::submit_all_transfers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/**
- * Submit all pre-configured transfer slots to the USB host controller.
- *
- * Sets `in_flight = true` with release ordering BEFORE calling
- * libusb_submit_transfer() so that if the callback fires before we finish
- * this loop (possible on a busy host controller) it always sees `in_flight`
- * as true for every slot it touches.
- *
- * On any submit failure: clears `in_flight` for the failed slot, marks all
- * remaining slots as shutdown (so teardown_context() does not attempt to
- * cancel transfers that were never submitted), then returns -1.
- *
- * @return  Number of successfully submitted slots, or -1 on the first failure.
- */
+// Schedule the full initial queue before consuming any data from the ring.
 void IsoTransferPool::prime_out_buffers() noexcept
 {
     SpscRingBuffer *const ring = ring_buffer();
     const auto n = static_cast<std::size_t>(audio_slot_count_);
+    std::size_t remaining = 0;
     for (std::size_t i = 0; i < n && i < transfers_.size(); ++i) {
         libusb_transfer *const transfer = transfers_[i];
         if (transfer == nullptr || transfer->buffer == nullptr) continue;
         uint32_t lens[kMaxBresPackets];
         const uint32_t total = compute_next_transfer_lengths(lens);
-        auto *const buf = reinterpret_cast<uint8_t *>(transfer->buffer);
-        bool from_ring = false;
-        if (!render_pcm_fade(buf, total)) {
-            if (ring != nullptr && total > 0U && ring->pop(buf, total)) {
-                from_ring = true;
-            } else if (idle_is_dop()) {
-                fill_gap(buf, 0, total);
-            } else {
-                fill_idle(buf, total);
-            }
-        }
-        if (from_ring) observe_dop_pcm(buf, total);
-        restamp_dop(buf, total);
-        note_pcm_tail(buf, total);
+        remaining += total;
         transfer->length = static_cast<int>(total);
         const int packets = std::min(transfer->num_iso_packets,
                                      static_cast<int>(kMaxBresPackets));
         for (int p = 0; p < packets; ++p) {
             transfer->iso_packet_desc[p].length = lens[p];
         }
+    }
+    // At high rates the entire client buffer may be shorter than the USB
+    // queue. Put the deficit BEFORE the music, never between two writes.
+    // Leave two transfers for the first callbacks while the client refills.
+    const auto reserve = ring && n >= 2 && !draining_.load()
+            ? std::min<std::size_t>(ring->size() / 2,
+                                    transfers_[0]->length + transfers_[1]->length)
+            : 0U;
+    for (std::size_t i = 0; i < n; ++i) {
+        auto *t = transfers_[i];
+        if (!t || !t->buffer) continue;
+        if (ring && !draining_.load() && !iso_output_hold_active() &&
+            remaining + reserve > ring->size()) {
+            if (idle_is_dop()) fill_gap(t->buffer, 0, t->length);
+            else fill_idle(t->buffer, t->length);
+            restamp_dop(t->buffer, t->length);
+        } else {
+            fill_output(slots_[i], t->buffer, t->length);
+        }
+        remaining -= t->length;
     }
 }
 
@@ -1282,6 +1240,7 @@ int IsoTransferPool::submit_all_transfers() noexcept
 
         const int rc = libusb_submit_transfer(transfers_[i]);
         if (rc != LIBUSB_SUCCESS) {
+            fail_transfer();
             PLOGE("submit_all_transfers: slot[%zu] libusb_submit_transfer failed: "
                   "%s (%d) — aborting",
                   i, libusb_error_name(rc), rc);
@@ -1512,17 +1471,77 @@ void IsoTransferPool::remember_dop_marker(const uint8_t *buf, std::size_t n) noe
     last_dop_marker_.store(buf[aligned - 8U + 3U], std::memory_order_relaxed);
 }
 
-void IsoTransferPool::observe_dop_pcm(const uint8_t *buf, std::size_t n) noexcept
+bool IsoTransferPool::push_audio(const uint8_t *src, std::size_t bytes) noexcept
 {
-    if (stream_is_dop_.load(std::memory_order_relaxed)) return;
-    if (buf == nullptr || n < 32U || cfg_.bytes_per_audio_frame != 8U) return;
-    uint8_t marker = buf[3];
-    if (marker != kDopMarkerA && marker != kDopMarkerB) return;
-    for (std::size_t off = 0; off < 32U; off += 8U) {
-        if (buf[off + 3U] != marker || buf[off + 7U] != marker) return;
-        marker = static_cast<uint8_t>(marker ^ kDopToggleMask);
+    pending_.fetch_add(bytes, std::memory_order_release);
+    if (ring_buffer()->push(src, bytes)) return true;
+    pending_.fetch_sub(bytes, std::memory_order_release);
+    return false;
+}
+
+void IsoTransferPool::discard_queued(int fade_frames) noexcept
+{
+    // Only the non-RT producer waits. The callback never blocks on a drop.
+    while (reading_.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
+    auto *ring = ring_buffer();
+    const auto bytes = ring->size();
+    ring->reset();
+    pending_.fetch_sub(bytes);
+    discarded_.fetch_add(bytes);
+    draining_.store(false);
+    waiting_after_drop_ = true;
+    request_pcm_fade(fade_frames);
+    reading_.clear(std::memory_order_release);
+}
+
+void IsoTransferPool::complete_output(TransferSlot &slot, bool success,
+                                      uint32_t bad_packets) noexcept
+{
+    if (!success) transfer_errors_.fetch_add(1);
+    if (bad_packets) packet_errors_.fetch_add(bad_packets);
+    if (slot.payload_bytes) pending_.fetch_sub(slot.payload_bytes, std::memory_order_release);
+    slot.payload_bytes = 0;
+}
+
+void IsoTransferPool::fill_output(TransferSlot &slot, uint8_t *dst, uint32_t bytes) noexcept
+{
+    const auto bpf = cfg_.bytes_per_audio_frame;
+    auto *ring = ring_buffer();
+    const bool held = iso_output_hold_active();
+    if (held || !ring || reading_.test_and_set(std::memory_order_acquire)) {
+        if (held) held_frames_.fetch_add(bytes / bpf, std::memory_order_relaxed);
+        if (idle_is_dop()) fill_gap(dst, 0, bytes);
+        else fill_idle(dst, bytes);
+    } else {
+        if (!render_pcm_fade(dst, bytes)) {
+            const bool draining = draining_.load(std::memory_order_acquire);
+            std::size_t have = std::min<std::size_t>(ring->size(), bytes);
+            have -= have % bpf;
+            if (have && ring->pop(dst, have)) {
+                waiting_after_drop_ = false;
+                gap_frames_ = 0;
+                // Other native producers can also use the pool without the
+                // C API's counted push_audio path.
+                if (pending_.load(std::memory_order_acquire)) slot.payload_bytes = have;
+            } else {
+                have = 0;
+            }
+            if (have < bytes) {
+                const bool gap = !draining && !waiting_after_drop_;
+                if (gap) {
+                    increment_underrun_count();
+                    underrun_frames_.fetch_add((bytes - have) / bpf, std::memory_order_relaxed);
+                }
+                if (idle_is_dop() || (gap && !cfg_.strict_pcm && cfg_.pcm_slot_bytes))
+                    fill_gap(dst, have, bytes);
+                else
+                    fill_idle(dst + have, bytes - have);
+            }
+        }
+        note_pcm_tail(dst, bytes);
+        reading_.clear(std::memory_order_release);
     }
-    stream_is_dop_.store(true, std::memory_order_release);
+    restamp_dop(dst, bytes);
 }
 
 void IsoTransferPool::restamp_dop(uint8_t *buf, std::size_t n) noexcept
@@ -1551,19 +1570,12 @@ void IsoTransferPool::note_pcm_tail(const uint8_t *buf, std::size_t n) noexcept
     const std::size_t off = (n - (n % bpf)) - bpf;
     std::memcpy(last_pcm_frame_, buf + off, bpf);
     last_pcm_frame_bytes_ = static_cast<uint8_t>(bpf);
-    if (bpf == 8U) {
-        int32_t left = 0;
-        int32_t right = 0;
-        std::memcpy(&left, buf + off, 4);
-        std::memcpy(&right, buf + off + 4, 4);
-        last_pcm_l_.store(left, std::memory_order_relaxed);
-        last_pcm_r_.store(right, std::memory_order_relaxed);
-    }
 }
 
 void IsoTransferPool::request_pcm_fade(int frames) noexcept
 {
-    if (frames < 1 || cfg_.bytes_per_audio_frame != 8U) return;
+    if (frames < 1 || cfg_.strict_pcm || !cfg_.pcm_slot_bytes ||
+        cfg_.bytes_per_audio_frame > kMaxPcmFrameBytes) return;
     if (idle_is_dop()) return;
     if (silence_byte_.load(std::memory_order_relaxed) != 0) return;
     fade_total_ = frames;
@@ -1579,33 +1591,26 @@ bool IsoTransferPool::render_pcm_fade(uint8_t *dst, std::size_t n) noexcept
     }
     if (fade_request_.load(std::memory_order_acquire) != 0) {
         fade_request_.store(0, std::memory_order_relaxed);
-        fade_origin_l_ = last_pcm_l_.load(std::memory_order_relaxed);
-        fade_origin_r_ = last_pcm_r_.load(std::memory_order_relaxed);
+        std::memcpy(fade_origin_, last_pcm_frame_, sizeof fade_origin_);
         const int total = fade_total_ > 0 ? fade_total_ : 1;
         fade_total_ = total;
         fade_left_.store(total, std::memory_order_relaxed);
     }
     int left = fade_left_.load(std::memory_order_relaxed);
     if (left <= 0 || dst == nullptr || n == 0U) return false;
-    if (cfg_.bytes_per_audio_frame != 8U) {
-        fade_left_.store(0, std::memory_order_relaxed);
-        return false;
-    }
+    const auto bpf = cfg_.bytes_per_audio_frame;
+    const auto slot = cfg_.pcm_slot_bytes;
     const int total = fade_total_ > 0 ? fade_total_ : left;
-    const std::size_t frames = n / 8U;
+    const std::size_t frames = n / bpf;
     std::size_t frame = 0;
     while (frame < frames && left > 0) {
-        const int32_t l = static_cast<int32_t>(
-                (static_cast<int64_t>(fade_origin_l_) * left) / total);
-        const int32_t r = static_cast<int32_t>(
-                (static_cast<int64_t>(fade_origin_r_) * left) / total);
-        std::memcpy(dst + frame * 8U, &l, 4);
-        std::memcpy(dst + frame * 8U + 4U, &r, 4);
         --left;
+        scale_pcm_frame(dst + frame * bpf, fade_origin_, bpf / slot, slot,
+                        cfg_.pcm_valid_bits, left, total);
         ++frame;
     }
-    if (frame * 8U < n) {
-        std::memset(dst + frame * 8U, 0, n - frame * 8U);
+    if (frame * bpf < n) {
+        std::memset(dst + frame * bpf, 0, n - frame * bpf);
     }
     fade_left_.store(left, std::memory_order_relaxed);
     return true;
@@ -1633,7 +1638,9 @@ void IsoTransferPool::fill_gap(uint8_t *buf, std::size_t have, std::size_t need)
                 std::memcpy(frame, last_pcm_frame_, bpf);
                 dst = 0;
             }
-            while (dst + bpf <= need) {
+            // Never sustain the last sample as DC for more than 1 ms.
+            while (dst + bpf <= need && gap_frames_ < cfg_.sample_rate_hz / 1000U) {
+                ++gap_frames_;
                 std::memcpy(buf + dst, frame, bpf);
                 dst += bpf;
             }

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +26,8 @@
 #include "dsd_wire_mode.h"
 #include "native_dsd_formatter.h"
 #include "pcm_wire_formatter.h"
+#include "pcm_fade.h"
+#include "pcm_selection.h"
 #include "uac2_clock_control.h"
 #include "uac2_feature_volume.h"
 #include "uac2_descriptor_parser.h"
@@ -34,7 +37,7 @@
 #include "usb_iso_transfer_pool.h"
 #include "usb_session_transport.h"
 #include "usb_teardown.h"
-#include "ampdac_kernel.h"
+#include "ampdac_session.h"
 
 namespace {
 
@@ -54,12 +57,13 @@ void set_error(const std::string &message) {
     trace_line(message.c_str());
 }
 
-void note_open(libusb_device_handle *handle) noexcept {
+void remember_device(ampdac_session *session, libusb_device_handle *handle) noexcept {
     libusb_device_descriptor d{};
     if (libusb_get_device_descriptor(libusb_get_device(handle), &d) != LIBUSB_SUCCESS) {
         trace_line("open: no device descriptor");
         return;
     }
+    session->device = {d.idVendor, d.idProduct, d.bcdDevice};
     unsigned char vendor[96] = {0};
     unsigned char product[96] = {0};
     if (d.iManufacturer != 0) {
@@ -114,9 +118,8 @@ constexpr std::size_t kWriteChunkBytes = 16U * 1024U;
  * put until USB consumes, so a larger prefill never arrives and the
  * stream never starts. */
 constexpr std::size_t kClientBufferFloorBytes = 64U * 1024U;
-/* Two in-flight queues: prime_out_buffers takes one, the ring must
- * still hold another when the first callback runs. 16 URBs of 8
- * microframes is 32 ms; 50 ms leaves that queue plus a margin. */
+/* 16 URBs of 8 high-speed microframes cover 16 ms. Aim for 50 ms
+ * including this queue, subject to the client buffer limit above. */
 constexpr uint32_t kPrefillMs = 50;
 constexpr int kWriteTimeoutMs = 2000;
 constexpr useconds_t kWritePollUs = 500U;
@@ -180,17 +183,6 @@ void fill_strings(libusb_device_handle *handle,
     }
 }
 
-bool has_audio_in_flight(const IsoTransferPool &pool) noexcept {
-    const auto &slots = pool.slots();
-    const std::size_t n = std::min(
-            slots.size(),
-            static_cast<std::size_t>(pool.config().pool_size));
-    for (std::size_t i = 0; i < n; ++i) {
-        if (slots[i].in_flight.load(std::memory_order_acquire)) return true;
-    }
-    return false;
-}
-
 bool wire_is_zero(const uint8_t *p, std::size_t n) noexcept {
     if (p == nullptr) return true;
     for (std::size_t i = 0; i < n; ++i) {
@@ -199,46 +191,15 @@ bool wire_is_zero(const uint8_t *p, std::size_t n) noexcept {
     return true;
 }
 
-/** Byte offset of the first 8-frame DoP run, or n if there is none. */
-std::size_t dop_payload_offset(const uint8_t *p, std::size_t n) noexcept {
-    if (p == nullptr || n < 64U) return n;
-    for (std::size_t base = 0; base + 64U <= n; base += 8U) {
-        uint8_t marker = p[base + 3U];
-        if (marker != kDopMarkerA && marker != kDopMarkerB) continue;
-        bool ok = true;
-        for (std::size_t i = 0; i < 8U; ++i) {
-            const std::size_t off = base + i * 8U;
-            if (p[off + 3U] != marker || p[off + 7U] != marker) {
-                ok = false;
-                break;
-            }
-            marker = static_cast<uint8_t>(marker ^ kDopToggleMask);
-        }
-        if (ok) return base;
-    }
-    return n;
-}
-
 void apply_pcm_fade_in(uint8_t *wire, std::size_t bytes, int channels,
-                       int bytes_per_sample, int &left, int total) noexcept {
-    if (bytes_per_sample != 4) {
-        left = 0;
-        return;
-    }
+                       int slot, int bits, int &left, int total) noexcept {
     if (wire == nullptr || left <= 0 || total <= 0 || channels <= 0) return;
-    const std::size_t bpf = static_cast<std::size_t>(channels) * 4U;
+    const std::size_t bpf = static_cast<std::size_t>(channels) * slot;
     if (bytes < bpf) return;
     const std::size_t frames = bytes / bpf;
     for (std::size_t frame = 0; frame < frames && left > 0; ++frame) {
-        const int done = total - left;
-        for (int ch = 0; ch < channels; ++ch) {
-            int32_t sample = 0;
-            uint8_t *const p = wire + frame * bpf + static_cast<std::size_t>(ch) * 4U;
-            std::memcpy(&sample, p, 4);
-            sample = static_cast<int32_t>(
-                    (static_cast<int64_t>(sample) * done) / total);
-            std::memcpy(p, &sample, 4);
-        }
+        auto *p = wire + frame * bpf;
+        scale_pcm_frame(p, p, channels, slot, bits, total - left, total);
         --left;
     }
 }
@@ -282,168 +243,6 @@ void bind_stereo_channel_order(UsbPcmWireFormat &fmt,
             static_cast<unsigned>(as.nr_channels),
             what);
 }
-
-/** bBitResolution, or the width implied by the slot when the DAC left it 0. */
-uint8_t declared_pcm_bits(const Uac2AsGeneralInfo &as) noexcept {
-    if (as.bit_resolution > 0U) return as.bit_resolution;
-    if (as.subslot_size == 2U) return 16;
-    if (as.subslot_size == 3U) return 24;
-    if (as.subslot_size == 4U) return 32;
-    return 0;
-}
-
-bool pcm_alt_can_carry(
-        const Uac2StreamingEndpointInfo &candidate,
-        int channel_count,
-        int sample_rate_hz) noexcept {
-    const auto &as = candidate.as_general;
-    if (!as.is_present || as.format_type != UAC2_FORMAT_TYPE_I) return false;
-    if ((as.bm_formats & UAC_FORMAT_TYPE_I_PCM) == 0U) return false;
-    if (as.subslot_size != 2U && as.subslot_size != 3U && as.subslot_size != 4U) {
-        return false;
-    }
-    if (as.nr_channels != 0U &&
-        as.nr_channels != static_cast<uint8_t>(channel_count)) {
-        return false;
-    }
-    if (declared_pcm_bits(as) == 0U) return false;
-    const uint32_t frames =
-            (static_cast<uint32_t>(sample_rate_hz) + 7999U) / 8000U;
-    const uint32_t need = frames * as.subslot_size *
-            static_cast<uint32_t>(channel_count);
-    return candidate.effective_bytes_per_uframe >= need;
-}
-
-/** Lower is a better container for this declared width. */
-int pcm_slot_rank(uint8_t bits, uint8_t subslot) noexcept {
-    if (bits <= 16U) {
-        if (subslot == 2U) return 0;
-        if (subslot == 4U) return 1;
-        return 2;
-    }
-    if (bits <= 24U) {
-        if (subslot == 4U) return 0;
-        if (subslot == 3U) return 1;
-        return 2;
-    }
-    return subslot == 4U ? 0 : 1;
-}
-
-/**
- * Smallest advertised PCM width that can hold the file.
- * 32/24/16 → each file uses its own alt.
- * 32 and 16 → 32- and 24-bit files use 32, 16-bit uses 16.
- * 32 and 24 → 16- and 24-bit files use 24, 32-bit uses 32.
- * One alt carries every PCM file. A packed 3-byte slot loses to a 4-byte
- * slot of the same declared width.
- */
-const Uac2StreamingEndpointInfo *select_pcm_alt(
-        const std::vector<Uac2StreamingEndpointInfo> &candidates,
-        uint8_t source_bits,
-        int channel_count,
-        int sample_rate_hz) {
-    uint8_t target = 0;
-    bool fits = false;
-    for (const auto &candidate : candidates) {
-        if (!pcm_alt_can_carry(candidate, channel_count, sample_rate_hz)) {
-            continue;
-        }
-        const uint8_t bits = declared_pcm_bits(candidate.as_general);
-        if (bits >= source_bits) {
-            if (!fits || bits < target) {
-                fits = true;
-                target = bits;
-            }
-        } else if (!fits && bits > target) {
-            target = bits;
-        }
-    }
-    if (target == 0U) return nullptr;
-
-    const Uac2StreamingEndpointInfo *best = nullptr;
-    for (const auto &candidate : candidates) {
-        if (!pcm_alt_can_carry(candidate, channel_count, sample_rate_hz)) {
-            continue;
-        }
-        if (declared_pcm_bits(candidate.as_general) != target) continue;
-        if (best == nullptr) {
-            best = &candidate;
-            continue;
-        }
-        const int rank = pcm_slot_rank(target, candidate.as_general.subslot_size);
-        const int best_rank = pcm_slot_rank(target, best->as_general.subslot_size);
-        if (rank < best_rank ||
-            (rank == best_rank && candidate.alt_setting < best->alt_setting)) {
-            best = &candidate;
-        }
-    }
-    return best;
-}
-
-/**
- * Last resort: a DAC whose only PCM alternate is a packed 3-byte slot.
- * Four-byte selection has already failed for this rate and channel count.
- * DoP never comes here; it stays on a 4-byte slot.
- */
-const Uac2StreamingEndpointInfo *prefer_packed_pcm24(
-        const std::vector<Uac2StreamingEndpointInfo> &candidates,
-        int channel_count,
-        int sample_rate_hz) {
-    const uint32_t frames =
-            (static_cast<uint32_t>(sample_rate_hz) + 7999U) / 8000U;
-    const uint32_t need = frames * 3U * static_cast<uint32_t>(channel_count);
-    const Uac2StreamingEndpointInfo *best = nullptr;
-    for (const auto &candidate : candidates) {
-        const auto &as = candidate.as_general;
-        if (!as.is_present || as.format_type != UAC2_FORMAT_TYPE_I) continue;
-        if ((as.bm_formats & UAC_FORMAT_TYPE_I_PCM) == 0U) continue;
-        if (as.subslot_size != 3U || as.bit_resolution > 24U) continue;
-        if (as.nr_channels != 0U &&
-            as.nr_channels != static_cast<uint8_t>(channel_count)) {
-            continue;
-        }
-        if (candidate.effective_bytes_per_uframe < need) continue;
-        const int rank = (as.bit_resolution == 24U || as.bit_resolution == 0U) ? 0 : 1;
-        const int best_rank = best == nullptr
-                ? 2
-                : ((best->as_general.bit_resolution == 24U ||
-                    best->as_general.bit_resolution == 0U) ? 0 : 1);
-        if (best == nullptr || rank < best_rank ||
-            (rank == best_rank && candidate.alt_setting < best->alt_setting)) {
-            best = &candidate;
-        }
-    }
-    return best;
-}
-
-}  // namespace
-
-struct ampdac_session {
-    UsbDriverContext *ctx = nullptr;
-    Uac2StreamingEndpointInfo endpoint{};
-    ampdac_pcm_format format = AMPDAC_PCM_S32LE;
-    std::atomic<float> volume{1.0f};
-    bool configured = false;
-    bool started = false;
-    bool transfers_started = false;
-    bool dsd = false;
-    bool native_dsd = false;
-    uint8_t dop_marker = kDopMarkerA;
-    int pcm_fade_in_left = 0;
-    int pcm_fade_in_total = 0;
-    bool dop_lead_sent = false;
-    uint32_t skipped_silence_bytes = 0;
-    std::vector<uint8_t> dsd_carry;
-    AmpdacKernelClaim kernel{};
-    /* USB idVendor. 0x152a is Thesycon's own vendor ID; the product
-     * string is whatever brand the firmware was built for. */
-    uint16_t vendor_id = 0;
-    /* True when volume keys go to the host and the Feature Unit is writable.
-     * Sample gain may then leave unity. A knob DAC keeps this false. */
-    bool host_volume = false;
-};
-
-namespace {
 
 const Uac2StreamingEndpointInfo *match_endpoint(
         const std::vector<Uac2StreamingEndpointInfo> &candidates,
@@ -548,16 +347,7 @@ ampdac_status program_usb_stream(
     /* KA17's first claim reports 0 dB. The knob appears in the feature
      * unit only after a stream has been parked, which is why the next
      * app launch is already quiet. Do that park before any audio. */
-    bool ka17 = false;
-    {
-        libusb_device_descriptor volume_id{};
-        if (libusb_get_device_descriptor(libusb_get_device(ctx->device_handle),
-                                         &volume_id) == LIBUSB_SUCCESS &&
-            volume_id.idVendor == 0x2972U &&
-            volume_id.idProduct == 0x0093U) {
-            ka17 = true;
-        }
-    }
+    const bool ka17 = dac_quirks(session->device).publish_volume_knob;
     if (ka17) {
         const int first = uac2_volume_service_level();
         char line[96];
@@ -792,6 +582,20 @@ ampdac_status program_usb_stream(
         usleep(kDsdPllSettleUs);
     }
 
+    // A successful SET_CUR alone does not prove that switching the alternate
+    // left the clock at the requested rate. Verify before submitting any audio.
+    if (session->strict_pcm) {
+        uint32_t actual = 0;
+        if (!uac2_verify_clock_sample_rate(ctx->device_handle, ctx->ctrl_interface_number,
+                                           ctx->resolved_clock_source_id, usb_clock_hz, actual)) {
+            set_error("strict PCM: clock " + std::to_string(ctx->resolved_clock_source_id) +
+                      " requested " + std::to_string(usb_clock_hz) + " Hz, " +
+                      (actual ? "read " + std::to_string(actual) + " Hz" : "GET_CUR unavailable"));
+            return AMPDAC_ERR_CLOCK;
+        }
+        trace_line("strict PCM: clock rate verified by GET_CUR");
+    }
+
     IsoTransferPoolConfig pool_cfg;
     pool_cfg.sample_rate_hz = usb_clock_hz;
     pool_cfg.bytes_per_audio_frame = bytes_per_frame;
@@ -804,6 +608,11 @@ ampdac_status program_usb_stream(
             ? session->endpoint.feedback_interval
             : static_cast<uint8_t>(4);
     pool_cfg.max_packet_bytes = session->endpoint.effective_bytes_per_uframe;
+    if (!session->dsd) {
+        pool_cfg.pcm_slot_bytes = ctx->pcm_wire_format.subslot_bytes;
+        pool_cfg.pcm_valid_bits = ctx->pcm_wire_format.valid_bits;
+        pool_cfg.strict_pcm = session->strict_pcm;
+    }
 
     std::string pool_error;
     ctx->transfer_pool = IsoTransferPool::create(
@@ -826,55 +635,115 @@ std::size_t playback_prefill_bytes(const UsbPcmWireFormat &wire) {
         bytes = static_cast<uint64_t>(wire.sample_rate_hz) * bpf *
                 kPrefillMs / 1000U;
     }
-    const uint64_t primed = static_cast<uint64_t>(kIsoPoolSize) *
-            kIsoPacketsPerTransfer * (bpf > 0U ? bpf : 8U);
-    if (bytes < primed * 2U) bytes = primed * 2U;
+    // The pool calculates exact initial packet lengths and prepends idle
+    // slots if the client cannot supply an entire USB queue in one prefill.
     if (bytes > kClientBufferFloorBytes) bytes = kClientBufferFloorBytes;
-    return static_cast<std::size_t>(bytes);
+    return bpf ? static_cast<std::size_t>(bytes - bytes % bpf) : 0;
 }
 
-int push_wire_with_prefill(
+ampdac_status start_output(ampdac_session *session) {
+    auto &ctx = *session->ctx;
+    if (ctx.transfer_pool->failed() || ctx.transfer_pool->submit_all_transfers() < 1) {
+        set_error("ISO transfer submission failed");
+        return AMPDAC_ERR_IO;
+    }
+    session->transfers_started = true;
+    const auto live = !session->dsd ? UsbPlaybackState::StreamingPcm :
+            session->native_dsd ? UsbPlaybackState::StreamingNativeDsd : UsbPlaybackState::StreamingDop;
+    (void)ctx.playback_state.transition_to(live);
+    return AMPDAC_OK;
+}
+
+ampdac_status push_wire_with_prefill(
         ampdac_session *session,
         const uint8_t *wire,
-        std::size_t wire_bytes,
-        bool *transfers_started,
-        UsbPlaybackState live_state) {
+        std::size_t wire_bytes) {
     const auto deadline = std::chrono::steady_clock::now() +
             std::chrono::milliseconds(kWriteTimeoutMs);
     std::size_t prefill_goal =
             playback_prefill_bytes(session->ctx->pcm_wire_format);
     std::size_t chunk_offset = 0;
+    auto &pool = *session->ctx->transfer_pool;
+    const auto bpf = pool.config().bytes_per_audio_frame;
     while (chunk_offset < wire_bytes) {
+        if (pool.failed()) {
+            set_error("USB OUT transfer failed");
+            return AMPDAC_ERR_IO;
+        }
         if (std::chrono::steady_clock::now() >= deadline) {
             set_error("ring buffer back-pressure timeout");
             return AMPDAC_ERR_TIMEOUT;
         }
         const std::size_t free_bytes = session->ctx->ring_buffer->free_space();
-        if (free_bytes == 0U) {
+        if (free_bytes < bpf) {
             usleep(kWritePollUs);
             continue;
         }
 
-        const std::size_t push_bytes = std::min(free_bytes, wire_bytes - chunk_offset);
-        if (!session->ctx->ring_buffer->push(wire + chunk_offset, push_bytes)) {
+        const std::size_t push_bytes = std::min(free_bytes - free_bytes % bpf,
+                                                wire_bytes - chunk_offset);
+        if (!pool.push_audio(wire + chunk_offset, push_bytes)) {
             usleep(kWritePollUs);
             continue;
         }
         chunk_offset += push_bytes;
 
-        if (!*transfers_started) {
-            if (session->ctx->ring_buffer->size() < prefill_goal) {
-                continue;
-            }
-            const int submitted = session->ctx->transfer_pool->submit_all_transfers();
-            if (submitted < 1) {
-                set_error("ISO transfer submission failed");
-                return AMPDAC_ERR_IO;
-            }
-            *transfers_started = true;
-            session->transfers_started = true;
-            (void)session->ctx->playback_state.transition_to(live_state);
+        if (!session->transfers_started && session->ctx->ring_buffer->size() >= prefill_goal) {
+            const auto st = start_output(session);
+            if (st != AMPDAC_OK) return st;
         }
+    }
+    return AMPDAC_OK;
+}
+
+// Legacy pre-framed DoP only: decide once on the first eight non-padding
+// frames, even if they span writes. Never search inside established PCM.
+ampdac_status flush_probe(ampdac_session *s, bool dop) {
+    s->probe_dop = false;
+    auto &prefix = s->probe_frames;
+    const auto rate = s->ctx->pcm_wire_format.sample_rate_hz;
+    if (dop) {
+        s->ctx->transfer_pool->mark_stream_dop();
+        const auto frames = std::min<std::size_t>(rate / 20U, 8192U);
+        std::vector<uint8_t> idle(frames * 8U);
+        uint8_t marker = kDopMarkerA;
+        for (std::size_t i = 0; i < frames; i += 64)
+            marker = fill_dop_idle_stereo(idle.data() + i * 8,
+                                          std::min<std::size_t>(64, frames - i), marker);
+        const auto rc = push_wire_with_prefill(s, idle.data(), idle.size());
+        if (rc != AMPDAC_OK) return rc;
+    }
+    const std::size_t off = dop ? s->leading_zeros : 0;
+    auto rc = AMPDAC_OK;
+    if (prefix.size() > off)
+        rc = push_wire_with_prefill(s, prefix.data() + off, prefix.size() - off);
+    prefix.clear();
+    s->leading_zeros = 0;
+    return rc;
+}
+
+int probe_carrier(ampdac_session *s, const uint8_t *&data, std::size_t &bytes) {
+    auto &prefix = s->probe_frames;
+    const auto limit = playback_prefill_bytes(s->ctx->pcm_wire_format);
+    while (bytes >= 8U) {
+        const uint8_t *frame = data;
+        data += 8;
+        bytes -= 8;
+        prefix.insert(prefix.end(), frame, frame + 8);
+        if (prefix.size() == s->leading_zeros + 8 && wire_is_zero(frame, 8)) {
+            s->leading_zeros += 8;
+        } else {
+            const uint8_t marker = frame[3];
+            const auto frames = (prefix.size() - s->leading_zeros) / 8;
+            const auto expected = prefix[s->leading_zeros + 3] ^
+                                  (frames % 2 ? 0 : kDopToggleMask);
+            if ((marker != kDopMarkerA && marker != kDopMarkerB) ||
+                marker != frame[7] || marker != expected)
+                return flush_probe(s, false);
+            if (prefix.size() == s->leading_zeros + 64)
+                return flush_probe(s, true);
+        }
+        if (prefix.size() >= limit) return flush_probe(s, false);
     }
     return 0;
 }
@@ -892,7 +761,7 @@ extern "C" const char *ampdac_status_string(ampdac_status status) {
         case AMPDAC_ERR_FORMAT: return "PCM format rejected";
         case AMPDAC_ERR_CLOCK: return "UAC2 clock programming failed";
         case AMPDAC_ERR_IO: return "USB I/O error";
-        case AMPDAC_ERR_TIMEOUT: return "ring back-pressure timeout";
+        case AMPDAC_ERR_TIMEOUT: return "transport timeout";
         case AMPDAC_ERR_STATE: return "illegal session state";
         case AMPDAC_ERR_NOMEM: return "out of memory";
         case AMPDAC_ERR_INVALID: return "invalid argument";
@@ -951,19 +820,6 @@ extern "C" int ampdac_list_devices(ampdac_device_info *out, int max_devices) {
     libusb_free_device_list(list, 1);
     libusb_exit(usb);
     return written;
-}
-
-/* USB-IF vendor ID of Thesycon Systemlösungen. Devices that ship that
- * firmware enumerate as 152a. The brand in iManufacturer is not the
- * firmware: this SMSL reports vendor "SMSL". */
-constexpr uint16_t kThesyconVendorId = 0x152a;
-
-void remember_device(ampdac_session *session, libusb_device_handle *handle) noexcept {
-    libusb_device_descriptor d{};
-    if (libusb_get_device_descriptor(libusb_get_device(handle), &d) == LIBUSB_SUCCESS) {
-        session->vendor_id = d.idVendor;
-    }
-    note_open(handle);
 }
 
 static ampdac_session *open_matching(
@@ -1176,6 +1032,12 @@ extern "C" ampdac_session *ampdac_open_fd(int fd) {
 extern "C" ampdac_status ampdac_configure_pcm(
         ampdac_session *session,
         const ampdac_pcm_config *config) {
+    return ampdac_configure_pcm_ex(session, config, AMPDAC_PCM_COMPAT);
+}
+
+extern "C" ampdac_status ampdac_configure_pcm_ex(
+        ampdac_session *session, const ampdac_pcm_config *config,
+        ampdac_pcm_policy policy) {
     if (session == nullptr || session->ctx == nullptr || config == nullptr) {
         set_error("ampdac_configure_pcm: invalid session or config");
         return AMPDAC_ERR_INVALID;
@@ -1189,7 +1051,25 @@ extern "C" ampdac_status ampdac_configure_pcm(
         return AMPDAC_ERR_INVALID;
     }
 
+    if ((policy != AMPDAC_PCM_COMPAT && policy != AMPDAC_PCM_ONLY &&
+         policy != AMPDAC_PCM_STRICT) ||
+        (config->format != AMPDAC_PCM_S16LE && config->format != AMPDAC_PCM_S24_3LE &&
+         config->format != AMPDAC_PCM_S32LE && config->format != AMPDAC_PCM_F32LE)) {
+        set_error("unknown PCM policy or format");
+        return AMPDAC_ERR_INVALID;
+    }
+    if (policy == AMPDAC_PCM_STRICT &&
+        (config->format == AMPDAC_PCM_F32LE || config->volume != 1.0f)) {
+        set_error("strict PCM requires integer samples and unity gain");
+        return AMPDAC_ERR_FORMAT;
+    }
     UsbDriverContext *ctx = session->ctx;
+    // At full speed even bInterval=1 means 1 ms, not a 125 us microframe.
+    if (policy == AMPDAC_PCM_STRICT &&
+        libusb_get_device_speed(libusb_get_device(ctx->device_handle)) < LIBUSB_SPEED_HIGH) {
+        set_error("strict PCM requires USB high speed or faster");
+        return AMPDAC_ERR_UNSUPPORTED;
+    }
     const auto candidates = uac2_find_streaming_endpoints(ctx->device_handle);
     if (candidates.empty()) {
         set_error("no UAC2 isochronous OUT endpoints");
@@ -1200,32 +1080,17 @@ extern "C" ampdac_status ampdac_configure_pcm(
     // Match the file to the narrowest PCM alt whose declared width can
     // hold it. DoP disguised as PCM at the carrier rates stays on the
     // 32-bit alt: that is the layout the marker already uses.
-    const bool dop_carrier =
-            config->sample_rate_hz == 176400U ||
+    const bool dop_carrier = policy == AMPDAC_PCM_COMPAT && config->channels == 2 &&
+            (config->format == AMPDAC_PCM_S24_3LE || config->format == AMPDAC_PCM_S32LE) &&
+            (config->sample_rate_hz == 176400U ||
             config->sample_rate_hz == 352800U ||
-            config->sample_rate_hz == 705600U;
-    uint8_t source_bits = 32;
-    if (config->format == AMPDAC_PCM_S16LE) source_bits = 16;
-    else if (config->format == AMPDAC_PCM_S24_3LE) source_bits = 24;
-    /* This firmware's 32-bit PCM alternate plays the low byte as audio.
-     * Float has no integer width, so it used to be classified as 32 and
-     * opened that alternate. A real 32-bit file would open it too.
-     * Cap both at 24. Any other vendor ID keeps the 32-bit alternate.
-     * DoP is not capped: a carrier rate with source_bits != 16 still
-     * skips the selection below and opens the 32-bit alternate. */
-    if (session->vendor_id == kThesyconVendorId && source_bits > 24U) {
-        source_bits = 24;
-        trace_line("pcm thesycon vid=152a: 32-bit alternate skipped, width=24");
-    }
+            config->sample_rate_hz == 705600U);
+    const auto quirks = dac_quirks(session->device);
+    const unsigned source_bits = pcm::integer_bits(config->format);
+    if (!source_bits && quirks.prefer_narrow_float)
+        trace_line("pcm quirk: F32 prefers the narrowest usable PCM alternate");
     const Uac2StreamingEndpointInfo *selected = nullptr;
-    if (!(dop_carrier && source_bits != 16U)) {
-        selected = select_pcm_alt(
-                candidates,
-                source_bits,
-                static_cast<int>(config->channels),
-                static_cast<int>(config->sample_rate_hz));
-    }
-    if (selected == nullptr) {
+    if (dop_carrier) {
         selected = uac2_select_endpoint_for_format(
             candidates,
             32,
@@ -1233,7 +1098,7 @@ extern "C" ampdac_status ampdac_configure_pcm(
             static_cast<int>(config->sample_rate_hz),
             true);
     }
-    if (selected == nullptr) {
+    if (dop_carrier && selected == nullptr) {
         selected = uac2_select_endpoint_for_format(
                 candidates,
                 32,
@@ -1242,10 +1107,13 @@ extern "C" ampdac_status ampdac_configure_pcm(
                 false);
     }
     if (selected == nullptr) {
-        selected = prefer_packed_pcm24(
-                candidates,
-                static_cast<int>(config->channels),
-                static_cast<int>(config->sample_rate_hz));
+        selected = pcm::select(candidates, *config, policy, quirks);
+    }
+    if (!selected && policy == AMPDAC_PCM_STRICT) {
+        set_error("strict PCM: no lossless alternate for " + std::to_string(source_bits) +
+                  " bits, " + std::to_string(config->sample_rate_hz) + " Hz, " +
+                  std::to_string(config->channels) + " channels");
+        return AMPDAC_ERR_UNSUPPORTED;
     }
     if (selected == nullptr ||
         (selected->as_general.subslot_size != 4U &&
@@ -1263,6 +1131,11 @@ extern "C" ampdac_status ampdac_configure_pcm(
                 : static_cast<uint8_t>(subslot == 3U ? 24 : 32);
     if (subslot == 3U && valid_bits > 24U) valid_bits = 24;
     if (subslot == 2U && valid_bits > 16U) valid_bits = 16;
+    if (policy == AMPDAC_PCM_STRICT &&
+        (valid_bits < source_bits || !selected->as_general.bit_resolution)) {
+        set_error("strict PCM: endpoint cannot guarantee source resolution");
+        return AMPDAC_ERR_FORMAT;
+    }
     ctx->pcm_valid_bit_depth = valid_bits;
     ctx->pcm_wire_format = UsbPcmWireFormat{
             config->sample_rate_hz,
@@ -1292,6 +1165,10 @@ extern "C" ampdac_status ampdac_configure_pcm(
     }
     (void)ctx->playback_state.transition_to(UsbPlaybackState::Configured);
     session->dsd = false;
+    session->strict_pcm = policy == AMPDAC_PCM_STRICT;
+    session->probe_dop = dop_carrier && subslot == 4 && valid_bits >= 24;
+    session->probe_frames.clear();
+    session->leading_zeros = 0;
 
     const ampdac_status usb_st = program_usb_stream(
             session,
@@ -1306,8 +1183,6 @@ extern "C" ampdac_status ampdac_configure_pcm(
     session->dsd = false;
     session->pcm_fade_in_left = 0;
     session->pcm_fade_in_total = 0;
-    session->dop_lead_sent = false;
-    session->skipped_silence_bytes = 0;
     session->native_dsd = false;
     ctx->was_dsd_session = false;
     ctx->dsd_wire_mode = DsdWireMode::Native;
@@ -1416,6 +1291,7 @@ extern "C" ampdac_status ampdac_configure_dsd(
     bind_stereo_channel_order(ctx->pcm_wire_format, selected->as_general);
     (void)ctx->playback_state.transition_to(UsbPlaybackState::Configured);
     session->dsd = true;
+    session->strict_pcm = false;
     session->native_dsd = native;
 
     const ampdac_status usb_st = program_usb_stream(
@@ -1430,8 +1306,8 @@ extern "C" ampdac_status ampdac_configure_dsd(
     session->dop_marker = kDopMarkerA;
     session->pcm_fade_in_left = 0;
     session->pcm_fade_in_total = 0;
-    session->dop_lead_sent = false;
-    session->skipped_silence_bytes = 0;
+    session->probe_dop = false;
+    session->probe_frames.clear();
     session->dsd_carry.clear();
     session->volume.store(1.0f, std::memory_order_relaxed);
     ctx->was_dsd_session = true;
@@ -1515,6 +1391,9 @@ extern "C" ampdac_status ampdac_drop(ampdac_session *session) {
         return AMPDAC_ERR_INVALID;
     }
     session->dsd_carry.clear();
+    session->probe_frames.clear();
+    session->leading_zeros = 0;
+    session->draining = false;
     if (!session->started || session->ctx->ring_buffer == nullptr ||
         session->ctx->transfer_pool == nullptr) {
         return AMPDAC_OK;
@@ -1525,39 +1404,56 @@ extern "C" ampdac_status ampdac_drop(ampdac_session *session) {
      * clears the marker and the DAC leaves DSD. */
     const bool dop_pcm = !session->dsd &&
             session->ctx->transfer_pool->stream_is_dop();
-    if (!session->dsd && !dop_pcm) {
+    int frames = 0;
+    if (!session->dsd && !dop_pcm && !session->strict_pcm && session->transfers_started) {
         const uint32_t rate = session->ctx->pcm_wire_format.sample_rate_hz;
-        int frames = rate > 0U ? static_cast<int>(rate / 125U) : 352;
+        frames = rate > 0U ? static_cast<int>(rate / 125U) : 352;
         if (frames < 32) frames = 32;
         if (frames > 8000) frames = 8000;
-        session->ctx->transfer_pool->request_pcm_fade(frames);
         session->pcm_fade_in_left = frames;
         session->pcm_fade_in_total = frames;
     }
-    /* New completions play silence or the ramp. A callback that already
-     * took the ring pointer finishes its pop before the indices are cleared. */
-    session->ctx->transfer_pool->attach_ring_buffer(nullptr);
-    usleep(1000);
-    session->ctx->ring_buffer->reset();
-    if ((session->dsd && !session->native_dsd) || dop_pcm) {
-        /* Continue the marker the wire just used. A silence pattern that
-         * restarts at 0x05 while the stream was on 0xFA drops DoP lock. */
-        const uint8_t last = session->ctx->transfer_pool->last_dop_marker();
-        uint8_t marker = (last == kDopMarkerA || last == kDopMarkerB)
-                ? static_cast<uint8_t>(last ^ kDopToggleMask)
-                : session->dop_marker;
-        uint8_t block[64U * kDsdStereoWireBytes];
-        for (int i = 0; i < 4; ++i) {
-            marker = fill_dop_idle_stereo(block, 64U, marker);
-            (void)session->ctx->ring_buffer->push(block, sizeof(block));
-        }
-        session->dop_marker = marker;
-    } else if (session->native_dsd) {
-        uint8_t block[2048];
-        std::memset(block, kNativeDsdSilenceByte, sizeof(block));
-        (void)session->ctx->ring_buffer->push(block, sizeof(block));
+    // The consumer emits format-specific idle until new data arrives.
+    session->ctx->transfer_pool->discard_queued(frames);
+    return AMPDAC_OK;
+}
+
+extern "C" ampdac_status ampdac_drain(ampdac_session *session) {
+    if (!session || !session->ctx) return AMPDAC_ERR_INVALID;
+    if (!session->started || !session->ctx->transfer_pool || iso_output_hold_active()) {
+        set_error("drain requires a started stream with hold released");
+        return AMPDAC_ERR_STATE;
     }
-    session->ctx->transfer_pool->attach_ring_buffer(session->ctx->ring_buffer.get());
+    if (!session->dsd_carry.empty()) {
+        set_error("incomplete DSD frame at EOF");
+        return AMPDAC_ERR_FORMAT;
+    }
+    auto &pool = *session->ctx->transfer_pool;
+    session->draining = true;
+    pool.begin_drain();
+    if (session->probe_dop) {
+        const auto rc = flush_probe(session, false);
+        if (rc != AMPDAC_OK) return rc;
+    }
+    if (!session->transfers_started && pool.pending_bytes()) {
+        const auto rc = start_output(session);
+        if (rc != AMPDAC_OK) return rc;
+    }
+    const uint64_t bps = uint64_t(pool.config().sample_rate_hz) * pool.config().bytes_per_audio_frame;
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(kWriteTimeoutMs + pool.pending_bytes() * 1000U / bps);
+    while (pool.pending_bytes() && !pool.failed()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            set_error("drain: USB OUT completion timeout");
+            return AMPDAC_ERR_TIMEOUT;
+        }
+        usleep(kWritePollUs);
+    }
+    if (pool.failed() || pool.packet_errors() || pool.transfer_errors() ||
+        (session->strict_pcm && pool.underrun_frames())) {
+        set_error("drain: USB OUT errors or strict PCM underrun");
+        return AMPDAC_ERR_IO;
+    }
     return AMPDAC_OK;
 }
 
@@ -1615,7 +1511,7 @@ void log_first_wire_peak(const uint8_t *payload, std::size_t bytes,
 }
 
 extern "C" int ampdac_write(ampdac_session *session, const void *pcm, size_t bytes) {
-    if (session == nullptr || session->ctx == nullptr || pcm == nullptr) {
+    if (session == nullptr || session->ctx == nullptr || pcm == nullptr || bytes > INT_MAX) {
         set_error("ampdac_write: invalid arguments");
         return AMPDAC_ERR_INVALID;
     }
@@ -1625,20 +1521,18 @@ extern "C" int ampdac_write(ampdac_session *session, const void *pcm, size_t byt
         return AMPDAC_ERR_STATE;
     }
     if (bytes == 0) return 0;
+    if (session->draining) {
+        set_error("write after drain: drop or reopen the stream first");
+        return AMPDAC_ERR_STATE;
+    }
 
     const auto *input = static_cast<const uint8_t *>(pcm);
-    bool transfers_started = session->transfers_started ||
-            has_audio_in_flight(*session->ctx->transfer_pool);
     std::array<uint8_t, kWriteChunkBytes> wire_chunk{};
 
     if (session->dsd) {
         const std::size_t in_per_frame = session->native_dsd
                 ? kNativeDsdInputBytesPerFrame
                 : kDopInputBytesPerFrame;
-        const UsbPlaybackState live = session->native_dsd
-                ? UsbPlaybackState::StreamingNativeDsd
-                : UsbPlaybackState::StreamingDop;
-
         session->dsd_carry.insert(
                 session->dsd_carry.end(), input, input + bytes);
         std::size_t carry_offset = 0;
@@ -1664,9 +1558,7 @@ extern "C" int ampdac_write(ampdac_session *session, const void *pcm, size_t byt
             const int pushed = push_wire_with_prefill(
                     session,
                     wire_chunk.data(),
-                    frames * kDsdStereoWireBytes,
-                    &transfers_started,
-                    live);
+                    frames * kDsdStereoWireBytes);
             if (pushed < 0) return pushed;
             carry_offset += frames * in_per_frame;
         }
@@ -1687,19 +1579,12 @@ extern "C" int ampdac_write(ampdac_session *session, const void *pcm, size_t byt
     std::size_t input_offset = 0;
     while (input_offset < bytes) {
         const std::size_t remaining = bytes - input_offset;
-        std::size_t in_chunk = remaining;
-        const std::size_t slot = session->ctx->pcm_wire_format.subslot_bytes;
-        const std::size_t samples = slot > 0U ? wire_chunk.size() / slot : 0U;
-        if (session->format == AMPDAC_PCM_S16LE) {
-            in_chunk = std::min(remaining, samples * 2U);
-            in_chunk -= in_chunk % 2U;
-        } else if (session->format == AMPDAC_PCM_S24_3LE) {
-            in_chunk = std::min(remaining, samples * 3U);
-            in_chunk -= in_chunk % 3U;
-        } else {
-            in_chunk = std::min(remaining, samples * 4U);
-            in_chunk -= in_chunk % 4U;
-        }
+        const auto &fmt = session->ctx->pcm_wire_format;
+        const std::size_t input_bpf = fmt.channel_count *
+                (session->format == AMPDAC_PCM_S16LE ? 2U :
+                 session->format == AMPDAC_PCM_S24_3LE ? 3U : 4U);
+        const std::size_t in_chunk = input_bpf * std::min(
+                remaining / input_bpf, wire_chunk.size() / fmt.bytes_per_frame());
         if (in_chunk == 0) break;
 
         PcmFormatResult formatted{};
@@ -1722,6 +1607,7 @@ extern "C" int ampdac_write(ampdac_session *session, const void *pcm, size_t byt
             apply_pcm_fade_in(wire_chunk.data(), formatted.bytes_written,
                               session->ctx->pcm_wire_format.channel_count,
                               session->ctx->pcm_wire_format.subslot_bytes,
+                              fmt.valid_bits,
                               session->pcm_fade_in_left,
                               session->pcm_fade_in_total);
         }
@@ -1730,73 +1616,11 @@ extern "C" int ampdac_write(ampdac_session *session, const void *pcm, size_t byt
                 formatted.bytes_written,
                 session->ctx->pcm_wire_format);
 
-        /* DeaDBeeF writes a period of zeros before DoP is ready. Those zeros
-         * go out as PCM and the DAC sometimes never enters DSD. Hold them
-         * until real samples arrive, then start DoP from marked silence.
-         * Bytes before the first marker must not be queued: SMSL samples
-         * the format at the start of the stream and will not switch later. */
         const uint8_t *payload = wire_chunk.data();
         std::size_t payload_bytes = formatted.bytes_written;
-        if (!session->transfers_started) {
-            const auto &wire_fmt = session->ctx->pcm_wire_format;
-            const uint32_t bpf = static_cast<uint32_t>(wire_fmt.bytes_per_frame());
-            const uint32_t silence_cap = wire_fmt.sample_rate_hz > 0 && bpf > 0
-                    ? (wire_fmt.sample_rate_hz / 20U) * bpf
-                    : 0U;
-            const std::size_t dop_at = dop_payload_offset(
-                    wire_chunk.data(), formatted.bytes_written);
-            if (dop_at < formatted.bytes_written) {
-                session->ctx->transfer_pool->mark_stream_dop();
-                session->skipped_silence_bytes = 0;
-                if (!session->dop_lead_sent) {
-                    session->dop_lead_sent = true;
-                    /* 50 ms of marked silence before the music. SMSL decides
-                     * PCM vs DSD from the start of the stream and will not
-                     * switch later if that start was zeros. */
-                    int left = wire_fmt.sample_rate_hz > 0
-                            ? static_cast<int>(wire_fmt.sample_rate_hz / 20U)
-                            : 882;
-                    if (left < 128) left = 128;
-                    if (left > 8192) left = 8192;
-                    uint8_t marker = kDopMarkerA;
-                    uint8_t block[64U * kDsdStereoWireBytes];
-                    while (left > 0) {
-                        const int n = left > 64 ? 64 : left;
-                        marker = fill_dop_idle_stereo(
-                                block, static_cast<std::size_t>(n), marker);
-                        std::size_t off = 0;
-                        const std::size_t nbytes =
-                                static_cast<std::size_t>(n) * kDsdStereoWireBytes;
-                        while (off < nbytes) {
-                            const std::size_t free_bytes =
-                                    session->ctx->ring_buffer->free_space();
-                            if (free_bytes == 0U) {
-                                usleep(kWritePollUs);
-                                continue;
-                            }
-                            const std::size_t take = std::min(free_bytes, nbytes - off);
-                            if (!session->ctx->ring_buffer->push(block + off, take)) {
-                                usleep(kWritePollUs);
-                                continue;
-                            }
-                            off += take;
-                        }
-                        left -= n;
-                    }
-                    session->dop_marker = marker;
-                }
-                payload += dop_at;
-                payload_bytes -= dop_at;
-            } else if (wire_is_zero(wire_chunk.data(), formatted.bytes_written) &&
-                       silence_cap > 0U &&
-                       session->skipped_silence_bytes < silence_cap) {
-                session->skipped_silence_bytes +=
-                        static_cast<uint32_t>(formatted.bytes_written);
-                input_offset += in_chunk;
-                continue;
-            } else {
-                session->skipped_silence_bytes = 0;
-            }
+        if (session->probe_dop) {
+            const int rc = probe_carrier(session, payload, payload_bytes);
+            if (rc < 0) return rc;
         }
 
         if (payload_bytes == 0U) {
@@ -1807,17 +1631,22 @@ extern "C" int ampdac_write(ampdac_session *session, const void *pcm, size_t byt
                 payload,
                 payload_bytes,
                 session->ctx->pcm_wire_format.subslot_bytes);
-        const int pushed = push_wire_with_prefill(
-                session,
-                payload,
-                payload_bytes,
-                &transfers_started,
-                UsbPlaybackState::StreamingPcm);
+        const int pushed = push_wire_with_prefill(session, payload, payload_bytes);
         if (pushed < 0) return pushed;
         input_offset += in_chunk;
     }
 
     return static_cast<int>(input_offset);
+}
+
+extern "C" ampdac_status ampdac_get_integrity(
+        const ampdac_session *session, ampdac_integrity_stats *out) {
+    if (!session || !session->ctx || !out) return AMPDAC_ERR_INVALID;
+    if (!session->ctx->transfer_pool) return AMPDAC_ERR_STATE;
+    const auto &pool = *session->ctx->transfer_pool;
+    *out = {pool.packet_errors(), pool.transfer_errors(), pool.underrun_frames(),
+            pool.held_frames(), pool.pending_bytes(), pool.discarded_bytes()};
+    return AMPDAC_OK;
 }
 
 extern "C" ampdac_status ampdac_get_stats(
@@ -1863,7 +1692,7 @@ static ampdac_status fill_capabilities(ampdac_session *session,
         if (ep.as_general.nr_channels > out->channels_max) {
             out->channels_max = ep.as_general.nr_channels;
         }
-        if (ep.as_general.bit_resolution > 0U &&
+        if (pcm::is_pcm(ep.as_general) && ep.as_general.bit_resolution > 0U &&
             out->bit_depth_count < AMPDAC_MAX_DEPTHS) {
             bool seen = false;
             for (int i = 0; i < out->bit_depth_count; ++i) {
@@ -2019,6 +1848,10 @@ extern "C" ampdac_status ampdac_probe_bus_address(
 
 extern "C" void ampdac_set_volume(ampdac_session *session, float volume) {
     if (session == nullptr) return;
+    if (session->strict_pcm && volume != 1.0f) {
+        set_error("strict PCM: software gain is fixed at unity");
+        return;
+    }
     if (volume < 0.0f) volume = 0.0f;
     if (volume > 1.0f) volume = 1.0f;
     if (!session->host_volume) {

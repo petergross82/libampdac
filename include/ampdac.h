@@ -15,9 +15,10 @@
  *       .format = AMPDAC_PCM_S16LE,
  *       .volume = 1.0f,                             // unity = bit-perfect
  *   };
- *   ampdac_configure_pcm(s, &cfg);
+ *   ampdac_configure_pcm_ex(s, &cfg, AMPDAC_PCM_STRICT);
  *   ampdac_start(s);
  *   ampdac_write(s, interleaved_pcm, nbytes);       // blocking, back-pressure
+ *   ampdac_drain(s);                               // check status before close
  *   ampdac_close(s);
  */
 
@@ -73,6 +74,16 @@ typedef struct ampdac_pcm_config {
     /** UI volume in [0, 1]. 1.0 is exact unity (bit-perfect). */
     float volume;
 } ampdac_pcm_config;
+
+/** Policy is passed separately so existing binary clients keep their layout. */
+typedef enum ampdac_pcm_policy {
+    /** Legacy players may send pre-framed DoP on a PCM carrier. */
+    AMPDAC_PCM_COMPAT = 0,
+    /** No DoP detection; allow gain, rounding and fades on explicit drop. */
+    AMPDAC_PCM_ONLY = 1,
+    /** Integer input, unity gain, sufficient resolution and unmodified frames. */
+    AMPDAC_PCM_STRICT = 2,
+} ampdac_pcm_policy;
 
 /**
  * How to wrap a 1-bit DSD file onto a UAC2 ISO OUT.
@@ -223,6 +234,10 @@ ampdac_session *ampdac_open_fd(int fd);
 ampdac_status ampdac_configure_pcm(ampdac_session *session,
                                    const ampdac_pcm_config *config);
 
+ampdac_status ampdac_configure_pcm_ex(ampdac_session *session,
+                                      const ampdac_pcm_config *config,
+                                      ampdac_pcm_policy policy);
+
 ampdac_status ampdac_configure_dsd(ampdac_session *session,
                                    const ampdac_dsd_config *config);
 
@@ -240,9 +255,17 @@ void ampdac_output_hold(int hold);
  */
 ampdac_status ampdac_drop(ampdac_session *session);
 
+/**
+ * Finish a finite stream, including one shorter than the startup prefill.
+ * Waits for USB OUT completions, not analogue playback. Call once at EOF,
+ * not between gapless tracks. Serialise with write/drop/close. Release hold
+ * first. On success close or drop before writing a new stream.
+ */
+ampdac_status ampdac_drain(ampdac_session *session);
+
 typedef struct ampdac_stream_stats {
     uint64_t underrun_count;
-    /** 0 until the first valid explicit-feedback IN packet. */
+    /** 0 while using nominal packet sizing, before feedback is acquired. */
     uint32_t feedback_q16_16;
     uint32_t ring_bytes;
     uint32_t ring_capacity;
@@ -251,20 +274,34 @@ typedef struct ampdac_stream_stats {
 ampdac_status ampdac_get_stats(const ampdac_session *session,
                                ampdac_stream_stats *out);
 
+/** Cumulative host-side counters. A failed URB may also report failed packets. */
+typedef struct ampdac_integrity_stats {
+    uint64_t packet_errors;
+    uint64_t transfer_errors;
+    uint64_t underrun_frames;
+    uint64_t held_frames;
+    uint64_t pending_wire_bytes;  /**< Ring + uncompleted OUT payload; excludes idle. */
+    uint64_t discarded_wire_bytes; /**< Explicit drop, not a USB failure. */
+} ampdac_integrity_stats;
+
+ampdac_status ampdac_get_integrity(const ampdac_session *session,
+                                   ampdac_integrity_stats *out);
+
 /**
  * Push interleaved samples for the configured session.
  * PCM: host decoder bytes in the format given to ampdac_configure_pcm.
  * DSD: interleaved MSBF DSD bytes (FFmpeg dsd_msbf / u8), no volume.
  * Blocks while the ring is full (500 µs poll). The whole call gives up
  * after ~2 s and returns AMPDAC_ERR_TIMEOUT; it does not return a short
- * count for back-pressure. ISO transfers start after the ring is half
- * full. A trailing partial sample that does not fill a frame is left
- * unconsumed and the return value is that shorter count.
+ * count for back-pressure. ISO transfers start after prefill or explicit drain.
+ * PCM consumes whole interleaved frames only; resubmit the trailing bytes.
+ * DSD carries incomplete groups until the next write. A negative return is
+ * terminal for the stream; do not replay a potentially partially queued buffer.
  * @return bytes consumed from input, or a negative ampdac_status.
  */
 int ampdac_write(ampdac_session *session, const void *pcm, size_t bytes);
 
-/** Volume UI position in [0, 1]. Applied on subsequent writes. */
+/** Software gain on host-owned DACs. Strict PCM rejects non-unity changes. */
 void ampdac_set_volume(ampdac_session *session, float volume);
 
 /**

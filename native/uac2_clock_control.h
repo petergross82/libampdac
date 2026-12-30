@@ -34,6 +34,15 @@ int uac2_set_clock_sample_rate(
         uint8_t clock_source_id,
         uint32_t sample_rate_hz) noexcept;
 
+// Check the source that acknowledged SET_CUR after the streaming alt is
+// active. A short or failed GET_CUR is not a match (actual_hz = 0).
+bool uac2_verify_clock_sample_rate(
+        libusb_device_handle *handle,
+        uint8_t control_interface,
+        uint8_t clock_source_id,
+        uint32_t expected_hz,
+        uint32_t &actual_hz) noexcept;
+
 /**
  * Scans the active configuration descriptor for a UAC2 CLOCK_SOURCE entity
  * (CS_INTERFACE / subtype 0x0A inside an Audio Control interface) and returns

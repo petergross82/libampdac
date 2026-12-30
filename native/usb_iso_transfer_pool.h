@@ -133,6 +133,9 @@ struct IsoTransferPoolConfig {
     uint8_t  sync_type                 = 0;    ///< UAC_ISO_SYNC_* of the OUT EP
     /// Endpoint payload cap per microframe (wMaxPacketSize). 0 = unknown.
     uint32_t max_packet_bytes          = 0;
+    uint8_t pcm_slot_bytes             = 0;  ///< Zero for native DSD and DoP.
+    uint8_t pcm_valid_bits             = 0;
+    bool strict_pcm                    = false;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -182,6 +185,7 @@ struct alignas(64) TransferSlot {
     std::atomic<bool>      in_flight          {false};
     std::atomic<bool>      shutdown           {false};
     uint32_t               consecutive_errors = 0;
+    uint32_t               payload_bytes = 0;  // Ring bytes in this OUT, excluding padding.
 
     // Maximum tolerated consecutive non-COMPLETED statuses (excluding CANCELLED)
     // before the slot gives up re-submission.  A real DAC bus fault produces a
@@ -203,7 +207,8 @@ struct alignas(64) TransferSlot {
           index             (other.index),
           in_flight         (other.in_flight.load(std::memory_order_relaxed)),
           shutdown          (other.shutdown.load(std::memory_order_relaxed)),
-          consecutive_errors(other.consecutive_errors)
+          consecutive_errors(other.consecutive_errors),
+          payload_bytes(other.payload_bytes)
     {}
 
     // Move-assignment — same rationale as the move constructor.
@@ -216,6 +221,7 @@ struct alignas(64) TransferSlot {
             shutdown.store(other.shutdown.load(std::memory_order_relaxed),
                            std::memory_order_relaxed);
             consecutive_errors = other.consecutive_errors;
+            payload_bytes = other.payload_bytes;
         }
         return *this;
     }
@@ -395,6 +401,25 @@ public:
         return ring_buffer_.load(std::memory_order_acquire);
     }
 
+    // One producer (write/drop/drain) and one event-thread consumer. Count
+    // bytes through completion, not just through the pop from the ring.
+    bool push_audio(const uint8_t *src, std::size_t bytes) noexcept;
+    void discard_queued(int fade_frames) noexcept;
+    void begin_drain() noexcept { draining_.store(true, std::memory_order_release); }
+    uint64_t pending_bytes() const noexcept { return pending_.load(std::memory_order_acquire); }
+    uint64_t discarded_bytes() const noexcept { return discarded_.load(); }
+    uint64_t underrun_frames() const noexcept { return underrun_frames_.load(); }
+    uint64_t held_frames() const noexcept { return held_frames_.load(); }
+    uint64_t packet_errors() const noexcept { return packet_errors_.load(); }
+    uint64_t transfer_errors() const noexcept { return transfer_errors_.load(); }
+    bool failed() const noexcept { return failed_.load(std::memory_order_acquire); }
+    void fail_transfer() noexcept {
+        transfer_errors_.fetch_add(1, std::memory_order_relaxed);
+        failed_.store(true, std::memory_order_release);
+    }
+    void complete_output(TransferSlot &slot, bool success, uint32_t bad_packets) noexcept;
+    void fill_output(TransferSlot &slot, uint8_t *dst, uint32_t bytes) noexcept;
+
     // ── Underrun telemetry ─────────────────────────────────────────────────────
 
     /**
@@ -508,11 +533,8 @@ public:
      *   1. `attach_ring_buffer()` — the callback needs a ring to drain.
      *   2. The LibusbEventThread is running — the event loop must be alive to
      *      receive the first completion callbacks.
-     *   3. The SPSC ring contains at least 50% capacity of real audio data —
-     *      submitting with an empty ring causes the first callbacks to output
-     *      sustained silence.  UAC2 DACs may respond with LIBUSB_TRANSFER_STALL
-     *      after prolonged silence in their active streaming alt setting, which
-     *      triggers `Triage::Shutdown` and permanently kills the callback chain.
+     *   3. The producer has reached its prefill target or requested EOF.
+     *      An explicit hold emits idle without consuming that prefill.
      *
      * Sets `in_flight = true` with `memory_order_release` BEFORE calling
      * `libusb_submit_transfer()` so the callback can never observe `in_flight`
@@ -523,7 +545,6 @@ public:
      *          transfers are NOT cancelled — the caller must invoke
      *          `teardown_context()` to drain and cancel all slots cleanly.
      */
-    void prime_out_buffers() noexcept;
     int submit_all_transfers() noexcept;
 
     /**
@@ -551,14 +572,15 @@ public:
         return cfg_.feedback_endpoint_address != 0;
     }
 
-    /** Last accepted explicit-feedback value, or 0 before the first valid IN. */
+    /** Last accepted explicit feedback, or 0 while sizing at the nominal rate. */
     [[nodiscard]] uint32_t current_feedback_q16_16() const noexcept {
         return feedback_q16_16_.load(std::memory_order_relaxed);
     }
 
     /**
      * Decodes one explicit-feedback ISO IN payload (3- or 4-byte USB audio
-     * feedback). Rejects values outside ±12.5% of the nominal Q16.16 rate.
+     * feedback). Acquire near nominal before applying the wider ±12.5%
+     * tracking window. Missing or invalid IN packets break acquisition.
      */
     void accept_feedback_bytes(const uint8_t *data, int length) noexcept;
 
@@ -731,9 +753,6 @@ public:
                stream_is_dop_.load(std::memory_order_relaxed);
     }
 
-    /** Latch DoP if [buf, buf+n) is four stereo frames with alternating markers. */
-    void observe_dop_pcm(const uint8_t *buf, std::size_t n) noexcept;
-
     /** Producer already saw DoP markers. Silence and fade must not clear them. */
     void mark_stream_dop() noexcept {
         stream_is_dop_.store(true, std::memory_order_release);
@@ -798,6 +817,7 @@ private:
      */
     void release_all() noexcept;
 
+    void prime_out_buffers() noexcept;
     IsoTransferPoolConfig              cfg_;
     uint32_t                           bytes_per_uframe_     = 0;
     uint32_t                           buffer_size_per_xfer_ = 0;
@@ -805,10 +825,8 @@ private:
     /// Bresenham phase accumulator for fractional-sample-rate packet sizing.
     ///
     /// Holds the running fractional remainder (always in [0, USB_HS_UFRAMES_PER_SEC))
-    /// across all microframe packets submitted by this pool.  Modified exclusively by
-    /// compute_next_transfer_lengths(), which is called only from allocate() (before any
-    /// submission) and from iso_transfer_callback (on the single libusb event thread).
-    /// No atomic needed — both call sites are serialised.
+    /// during nominal scheduling. Only the OUT scheduler touches either phase:
+    /// first during allocation and priming, then on the libusb event thread.
     uint32_t                           fractional_accumulator_ = 0U;
 
     /// Count of audio OUT slots at the front of transfers_/slots_. Feedback IN
@@ -819,9 +837,11 @@ private:
     /// 0 means "none yet — size packets with Bresenham against SOF".
     std::atomic<uint32_t>              feedback_q16_16_{0};
 
-    /// Fractional Q16.16 remainder for feedback-driven packet sizes. Touched
-    /// only on the libusb event thread (same as fractional_accumulator_).
+    /// Fractional Q16.16 remainder for feedback-driven packet sizes.
     uint32_t                           feedback_phase_ = 0;
+
+    /// Consecutive near-nominal reports, owned by the feedback callback.
+    unsigned                           feedback_startup_count_ = 0;
 
     /// Shift that brings this DAC's feedback word into Q16.16 samples/µframe.
     /// Learned from the first in-range word, same rule as snd-usb-audio.
@@ -847,6 +867,14 @@ private:
     /// guaranteed to be visible to the event thread's acquire-load in the
     /// callback before any transfer is submitted.
     std::atomic<SpscRingBuffer *>      ring_buffer_{nullptr};
+    std::atomic_flag                   reading_ = ATOMIC_FLAG_INIT;
+    std::atomic<bool>                  draining_{false};
+    std::atomic<bool>                  failed_{false};
+    std::atomic<uint64_t>              pending_{0}, discarded_{0};
+    std::atomic<uint64_t>              packet_errors_{0}, transfer_errors_{0};
+    std::atomic<uint64_t>              underrun_frames_{0}, held_frames_{0};
+    bool                               waiting_after_drop_ = false;
+    uint32_t                           gap_frames_ = 0;
 
     /// Cumulative count of isochronous underrun events.
     /// Incremented by the callback (relaxed) when the ring cannot supply a full
@@ -889,16 +917,13 @@ private:
     std::atomic<uint8_t> last_dop_marker_{0};
     /// Set when a PCM-classified stream is actually DoP. Never cleared.
     std::atomic<bool> stream_is_dop_{false};
-    std::atomic<int32_t> last_pcm_l_{0};
-    std::atomic<int32_t> last_pcm_r_{0};
     /// Last whole PCM frame queued for the DAC. Used to hold (L, R) across an
     /// underrun when the current buffer has no complete frame of its own.
     /// Touched only on the thread that fills OUT buffers.
     static constexpr std::size_t kMaxPcmFrameBytes = 32;
     uint8_t last_pcm_frame_[kMaxPcmFrameBytes]{};
     uint8_t last_pcm_frame_bytes_ = 0;
-    int32_t fade_origin_l_ = 0;
-    int32_t fade_origin_r_ = 0;
+    uint8_t fade_origin_[kMaxPcmFrameBytes]{};
     int fade_total_ = 0;
     std::atomic<int> fade_request_{0};
     std::atomic<int> fade_left_{0};

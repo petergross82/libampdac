@@ -18,15 +18,23 @@ On a UAC2 DAC that publishes explicit feedback, the DAC crystal is the clock
 master. ampdacd counts the feedback endpoint and submits the next packets to
 match it. The file rate is not resampled. Gain on this path is unity.
 
-PCM uses the narrowest alternate whose advertised width can hold the file.
-The DAC declares that width as `bBitResolution` on each PCM alternate.
+At startup some DACs report a different rate on the feedback endpoint even
+after acknowledging the requested clock setting. The transport sizes packets
+at the requested rate until three consecutive feedback reports are within
+0.2% of nominal, then follows the DAC without resetting the fractional frame
+position. This adds no fixed delay or silence. If feedback never qualifies,
+packet sizing stays nominal and `ampdac show transport` reports the wait.
+
+For integer PCM the transport picks the narrowest usable alternate that can
+hold the input. It checks `bBitResolution`, slot size, channels and packet
+capacity, not the alternate number or the brand. No DAC profile is required.
 
 | Advertised PCM alternates | 16-bit file | 24-bit file | 32-bit file |
 | --- | --- | --- | --- |
 | 32, 24 and 16 | 16 | 24 | 32 |
 | 32 and 16, as on FiiO KA17 | 16 | 32 | 32 |
-| 32 and 24, Thesycon firmware (USB vendor ID 152a) | 24 | 24 | 24 |
-| one alternate | that alternate | that alternate | that alternate |
+| 32 and 24, as on SMSL DS20 | 24 | 24 | 32 |
+| 24 only | 24 | 24 | rejected in strict mode; 24 otherwise |
 
 When the chosen slot is wider than the file, the sample stays in the top of
 the slot and the padding bits stay zero. A 16-bit file on the 16-bit
@@ -75,25 +83,21 @@ could see. The clock trace was not.
 | File | Kernel on that DAC | libampdac |
 | --- | --- | --- |
 | 16-bit PCM, FiiO KA17 | 16-bit alternate | 16-bit alternate. Release 0.3.20 opened the 32-bit alternate and put the sample in the top of the slot |
-| 24-bit PCM, Thesycon firmware (USB vendor ID 152a) | 32-bit alternate. ALSA has no 24-bit format on that card, so the padding byte is part of the slot | 24-bit alternate, when the DAC advertises one |
+| 24-bit PCM, SMSL DS20 (`152a:85dd`) | 32-bit alternate. ALSA has no 24-bit format on that card, so the padding byte is part of the slot | 24-bit alternate |
 | Same file on moOde, kernel entry | On the kernel path, moOde's MPD configuration resamples to 96 kHz by default. libampdac bypasses that: the file rate reaches the DAC unchanged | (no change; format stays the file width) |
 
-Whether that alternate difference is audible depends on the DAC firmware.
-On Thesycon firmware the 32-bit alternate plays the low byte as audio; the
-24-bit alternate does not. The device does not have to be one SMSL model.
-These units enumerate with Thesycon's USB vendor ID `152a`. The product
-string is the brand the firmware was given (on the unit we measured it is
-"SMSL"), so the transport matches the vendor ID, not the name and not one
-product ID. Release 0.3.25 does not open that 32-bit alternate for PCM.
-Float has no integer width, and a 32-bit file would open it too; both are
-sent as 24-bit, which keeps the low byte zero. A DAC with any other vendor
-ID is unchanged, including FiiO KA17, which has no 24-bit alternate. DoP
-still uses the 32-bit alternate: the marker lives in that slot.
+On the SMSL DS20, MP3 playback in `yamusic-rs` had problems on the 32-bit
+alternate. The transport sees decoded samples, not the codec. For `152a:85dd`
+only, F32 input prefers the narrowest usable PCM width of at least 16 bits:
+on the tested unit, alt 2 (24 bits in four bytes), not alt 1 (32 bits).
+This also applies to other F32 sources. Other devices, including other
+products with VID `152a`, prefer 32 bits for F32. This replaces the old
+vendor-wide cap. Neither integer S32 nor DoP uses the float workaround.
 
 Release 0.3.25 writes the FiiO KA17 knob back before the first samples.
 The streaming alternate comes back at 0 dB, so the first exclusive open of
 a process was louder than the next one. If the unit still reports full
-scale, the level is −21 dB. K7 and Thesycon firmware are not written.
+scale, the level is −21 dB. This knob workaround is specific to `2972:0093`.
 
 Release 0.3.27 publishes that KA17 knob only once per process. A later
 open that still reads 0 dB does not park the stream again. While the host
@@ -105,8 +109,51 @@ A knob DAC stays at unity sample gain, and its own knob is left alone.
 Linux reads the DAC keys in `ampdacd`. Android leaves those keys to the
 system stream, and the player writes the Feature Unit.
 
+Release 0.3.29 selects the PCM alternate from the DAC descriptors and, in
+strict mode, checks the clock with `GET_CUR`. The default ALSA device
+`ampdac` stays in compatibility mode, including float input and DoP
+detection. Strict PCM stays opt-in. At startup the transport keeps nominal
+packet sizes until three feedback reports are within 0.2% of the requested
+rate.
+
 On moOde, a separate difference applies: the kernel path resamples to 96 kHz
 by default. libampdac does not, so the file rate reaches the DAC unchanged.
+
+## Strict PCM
+
+Run `build/ampdac-cli play --strict track.flac`. For ALSA, define
+`pcm.ampdac_strict { type ampdac strict true }` and select `ampdac_strict`
+without a `plug` wrapper. Use the new plugin and daemon together. In C use
+`ampdac_configure_pcm_ex(s, &cfg, AMPDAC_PCM_STRICT)` with `volume = 1.0f`.
+
+Strict mode accepts S16_LE, packed S24_3LE and S32_LE, not float. The DAC
+must declare sufficient resolution and the requested channel count on a
+high-speed or faster link with `bInterval=1` (125 µs). Wider slots use zero
+padding below the sample. Software gain, fades and DoP detection are disabled.
+Hardware volume and safe startup still apply.
+
+After activating the alternate, strict mode reads `GET_CUR` from the clock
+source that accepted `SET_CUR`. A missing, short or mismatched reply fails
+configuration before audio is submitted. The rate list from `probe` can be
+incomplete. This checks the reported setting, not jitter, the physical clock,
+or processing inside the player or DAC. For players sending F32, use the
+default compatibility endpoint instead of `ampdac_strict`.
+
+`ampdac_configure_pcm` retains compatibility mode, which can detect pre-framed
+stereo DoP at the start of a 176400/352800/705600 Hz stream. `AMPDAC_PCM_ONLY`
+disables detection but permits gain and fades on drop. For raw DSD use
+`ampdac_configure_dsd`.
+
+`ampdac_write` consumes whole PCM frames. Include any remainder in the next
+write. At the end of the last track, release hold, call `ampdac_drain` and
+check its result before `ampdac_close`. Do not drain between gapless tracks.
+Drain starts even a short stream and waits for USB OUT completion. It reports
+USB errors and, in strict mode, underruns. To reuse a drained session, call
+`ampdac_drop`; this discards queued audio but cannot recall submitted USB
+requests. `ampdac_get_integrity` reports cumulative host-side counters for
+the session. They are not measurements of the DAC's I²S output.
+
+Regression test without DAC playback: `ctest --test-dir build --output-on-failure`.
 
 ## DACs this was run on
 
@@ -114,7 +161,7 @@ by default. libampdac does not, so the file rate reaches the DAC unchanged.
 | --- | --- | --- |
 | FiiO K7 | UAC2, asynchronous, explicit feedback | PCM up to 384 kHz / 32-bit, DSD up to DSD256. DSD512 and 768 kHz were left out: they were noisy, and the rate check does not accept DSD512 |
 | FiiO KA17 | UAC2, asynchronous, explicit feedback | PCM 44.1–768 kHz. Alternates: 32-bit, 16-bit, native DSD. DoP uses the 32-bit PCM alternate |
-| Thesycon firmware, USB vendor ID 152a (measured: 152a:85dd, product string "SMSL USB AUDIO") | UAC2, asynchronous, explicit feedback | 24-bit PCM, native DSD. The 32-bit PCM alternate is not opened |
+| SMSL DS20 (`152a:85dd`, "SMSL USB AUDIO") | UAC2, asynchronous, explicit feedback | 24-bit PCM, native DSD |
 | Texas Instruments PCM2706C | UAC1 | Not opened. An interface whose protocol is not `0x20` is skipped |
 
 ## What it does not do
@@ -140,25 +187,19 @@ second player on top of it.
 
 ## Packages
 
-[v0.3.25](https://github.com/petergross82/libampdac/releases/tag/v0.3.25).
+[v0.3.29](https://github.com/petergross82/libampdac/releases/tag/v0.3.29).
+This release has the desktop packages only. Volumio and moOde packages
+are not included.
 
 | Package | Where |
 | --- | --- |
-| `ampdac_0.3.25-1_amd64.deb` | Debian, Ubuntu, Linux Mint, Astra 1.8 (amd64). ALSA device `ampdac` |
-| `ampdac-0.3.25-1.x86_64.rpm` | Fedora, RHEL 9, openSUSE. ALSA device `ampdac`. Needs glibc 2.34 or newer |
-| `ampdac-volumio_0.3.25-1_armhf.deb` | Volumio 3, 32-bit Pi |
-| `ampdac-volumio_0.3.25-1_arm64.deb` | Volumio 3, 64-bit Pi |
-| `ampdac-moode_0.3.25-1_arm64.deb` | moOde 10.3.6, 64-bit only |
-
-The Volumio package was installed with `dpkg` on a 32-bit Volumio 3 image.
-The moOde package runs the install script that was used on moOde 10.3.6.
-Both images are Raspberry Pi OS. The moOde image we used is 64-bit; there
-is no 32-bit moOde build.
+| `ampdac_0.3.29-1_amd64.deb` | Debian, Ubuntu, Linux Mint, Astra 1.8 (amd64). ALSA device `ampdac` |
+| `ampdac-0.3.29-1.x86_64.rpm` | Fedora, RHEL 9, openSUSE. ALSA device `ampdac`. Needs glibc 2.34 or newer |
 
 ### Debian
 
 ~~~
-sudo apt install ./ampdac_0.3.25-1_amd64.deb
+sudo apt install ./ampdac_0.3.29-1_amd64.deb
 sudo usermod -aG audio "$USER"
 ~~~
 
@@ -195,79 +236,20 @@ sudo dpkg -r ampdac
 ### Fedora, RHEL, openSUSE
 
 ~~~
-sudo dnf install ./ampdac-0.3.25-1.x86_64.rpm
+sudo dnf install ./ampdac-0.3.29-1.x86_64.rpm
 sudo usermod -aG audio "$USER"
 ~~~
 
-On openSUSE the install command is `sudo zypper install ./ampdac-0.3.25-1.x86_64.rpm`.
+On openSUSE the install command is `sudo zypper install ./ampdac-0.3.29-1.x86_64.rpm`.
 Log in again so the `audio` group applies. The package enables `ampdac.socket`.
 The daemon, the ALSA device and the player setup are the same as on Debian.
 
 Remove it with `sudo dnf remove ampdac` or `sudo zypper remove ampdac`.
 
-### Volumio 3
-
-Use the armhf package on a 32-bit image and the arm64 package on a 64-bit
-image. Installing restarts Volumio once, so the plugin process loads.
-
-~~~
-sudo apt install ./ampdac-volumio_0.3.25-1_armhf.deb
-~~~
-
-Enable **ampdac** under Plugins → Installed plugins if it is off. Playback
-Options then lists the kernel card and **libampdac ·** the DAC name. Changing
-the output applies immediately. MPD is not restarted: the output is closed
-and opened again, and the queue stays. A gap of about two seconds is the
-USB handoff. On the 32-bit image, Unplugged went to the kernel card and back
-with the position kept.
-
-The Info button on the ampdac row runs `ampdac show transport`.
-
-The kernel entry is Volumio's normal plug → hardware path. The libampdac
-entry is the socket. While libampdac is selected, a USB rebind does not
-move the output back to HDMI. Volume for that entry is the DAC knob.
-`ampdac.service` is not enabled at boot. The socket starts the daemon.
-
-Remove it with:
-
-~~~
-sudo dpkg -r ampdac-volumio
-~~~
-
-That restores the kernel route, removes the Info button, and removes the
-units.
-
-### moOde
-
-64-bit only. Tested path: moOde 10.3.6.
-
-~~~
-sudo dpkg -i ampdac-moode_0.3.25-1_arm64.deb
-~~~
-
-Configure → Audio → Output device lists the kernel DAC and
-**libampdac ·** the DAC name. Changing the list applies immediately, including
-during playback. The gap is the USB handoff. Clicks or a short pause are
-expected. MPD is not restarted and the queue stays. CamillaDSP and the moOde
-equaliser are not in the chain while libampdac is selected. The kernel entry
-is moOde's normal route, with resampling and automatic format conversion as
-moOde sets them. The daemon is socket-activated and is not enabled at boot.
-
-Remove it with:
-
-~~~
-sudo dpkg -r ampdac-moode
-~~~
-
-That puts the output back on the kernel card and removes the extra list entry.
-
 ## Utilities
 
-`/usr/bin/ampdac` is the same program on Debian, Volumio, and moOde.
-
 `ampdac show status` says which output is open, whether `ampdacd` is
-running, and which player holds the socket. On Volumio it also prints the
-web label, the `volumio` PCM route, and the MPD outputs.
+running, and which player holds the socket.
 
 `ampdac show transport` prints one screen for the DAC and the live stream.
 Nothing playing is `playback: idle`.
@@ -299,19 +281,12 @@ Artifacts: `build/libampdac.so`, `build/ampdacd`, `build/ampdac-cli`,
 `./build/ipc_smoke ./build/ampdacd` checks the socket without a DAC.
 `scripts/build-deb.sh` rebuilds the Debian package.
 `scripts/build-rpm.sh` rebuilds the rpm. It needs `rpmbuild`.
-`scripts/build-player-debs.sh` packs the Volumio and moOde packages from
-`volumio/ampdac/bin` and `moode/ampdac/bin`. It does not cross-compile.
-`scripts/build-volumio-plugin.sh` is the cross build. It needs a Zig
-toolchain and libusb sources.
 
 ## Troubleshooting
 
 - **`ampdac show transport` cannot reach the socket on Debian.** The user
   is not in group `audio`, or the login is from before `usermod`. Log in
   again.
-- **The DAC stays on the kernel card.** On Volumio the plugin is off, or
-  Playback Options still names the kernel card. On moOde the Output device
-  list still names the kernel card. `ampdac show status` prints the route.
 - **claim returns BUSY.** PipeWire, Pulse, or the kernel driver still holds
   the card. Stop that playback. On a desktop,
   `systemctl --user stop pipewire pipewire-pulse wireplumber`.
@@ -320,6 +295,7 @@ toolchain and libusb sources.
 - **Dropouts while the Pi is busy.** The daemon asks for `SCHED_FIFO`. The
   systemd unit grants `CAP_SYS_NICE`. A hand-built binary needs the same
   capability, or it runs on the normal scheduler.
+
 ## License
 
 [MIT](LICENSE). Same as upstream. Keep the copyright notices.
