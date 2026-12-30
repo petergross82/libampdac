@@ -109,10 +109,17 @@ A knob DAC stays at unity sample gain, and its own knob is left alone.
 Linux reads the DAC keys in `ampdacd`. Android leaves those keys to the
 system stream, and the player writes the Feature Unit.
 
+Release 0.3.29 selects the PCM alternate from the DAC descriptors and, in
+strict mode, checks the clock with `GET_CUR`. The default ALSA device
+`ampdac` stays in compatibility mode, including float input and DoP
+detection. Strict PCM stays opt-in. At startup the transport keeps nominal
+packet sizes until three feedback reports are within 0.2% of the requested
+rate.
+
 On moOde, a separate difference applies: the kernel path resamples to 96 kHz
 by default. libampdac does not, so the file rate reaches the DAC unchanged.
 
-## Strict PCM in source builds
+## Strict PCM
 
 Run `build/ampdac-cli play --strict track.flac`. For ALSA, define
 `pcm.ampdac_strict { type ampdac strict true }` and select `ampdac_strict`
@@ -180,25 +187,19 @@ second player on top of it.
 
 ## Packages
 
-[v0.3.25](https://github.com/petergross82/libampdac/releases/tag/v0.3.25).
+[v0.3.29](https://github.com/petergross82/libampdac/releases/tag/v0.3.29).
+This release has the desktop packages only. Volumio and moOde packages
+are not included.
 
 | Package | Where |
 | --- | --- |
-| `ampdac_0.3.25-1_amd64.deb` | Debian, Ubuntu, Linux Mint, Astra 1.8 (amd64). ALSA device `ampdac` |
-| `ampdac-0.3.25-1.x86_64.rpm` | Fedora, RHEL 9, openSUSE. ALSA device `ampdac`. Needs glibc 2.34 or newer |
-| `ampdac-volumio_0.3.25-1_armhf.deb` | Volumio 3, 32-bit Pi |
-| `ampdac-volumio_0.3.25-1_arm64.deb` | Volumio 3, 64-bit Pi |
-| `ampdac-moode_0.3.25-1_arm64.deb` | moOde 10.3.6, 64-bit only |
-
-The Volumio package was installed with `dpkg` on a 32-bit Volumio 3 image.
-The moOde package runs the install script that was used on moOde 10.3.6.
-Both images are Raspberry Pi OS. The moOde image we used is 64-bit; there
-is no 32-bit moOde build.
+| `ampdac_0.3.29-1_amd64.deb` | Debian, Ubuntu, Linux Mint, Astra 1.8 (amd64). ALSA device `ampdac` |
+| `ampdac-0.3.29-1.x86_64.rpm` | Fedora, RHEL 9, openSUSE. ALSA device `ampdac`. Needs glibc 2.34 or newer |
 
 ### Debian
 
 ~~~
-sudo apt install ./ampdac_0.3.25-1_amd64.deb
+sudo apt install ./ampdac_0.3.29-1_amd64.deb
 sudo usermod -aG audio "$USER"
 ~~~
 
@@ -235,79 +236,20 @@ sudo dpkg -r ampdac
 ### Fedora, RHEL, openSUSE
 
 ~~~
-sudo dnf install ./ampdac-0.3.25-1.x86_64.rpm
+sudo dnf install ./ampdac-0.3.29-1.x86_64.rpm
 sudo usermod -aG audio "$USER"
 ~~~
 
-On openSUSE the install command is `sudo zypper install ./ampdac-0.3.25-1.x86_64.rpm`.
+On openSUSE the install command is `sudo zypper install ./ampdac-0.3.29-1.x86_64.rpm`.
 Log in again so the `audio` group applies. The package enables `ampdac.socket`.
 The daemon, the ALSA device and the player setup are the same as on Debian.
 
 Remove it with `sudo dnf remove ampdac` or `sudo zypper remove ampdac`.
 
-### Volumio 3
-
-Use the armhf package on a 32-bit image and the arm64 package on a 64-bit
-image. Installing restarts Volumio once, so the plugin process loads.
-
-~~~
-sudo apt install ./ampdac-volumio_0.3.25-1_armhf.deb
-~~~
-
-Enable **ampdac** under Plugins → Installed plugins if it is off. Playback
-Options then lists the kernel card and **libampdac ·** the DAC name. Changing
-the output applies immediately. MPD is not restarted: the output is closed
-and opened again, and the queue stays. A gap of about two seconds is the
-USB handoff. On the 32-bit image, Unplugged went to the kernel card and back
-with the position kept.
-
-The Info button on the ampdac row runs `ampdac show transport`.
-
-The kernel entry is Volumio's normal plug → hardware path. The libampdac
-entry is the socket. While libampdac is selected, a USB rebind does not
-move the output back to HDMI. Volume for that entry is the DAC knob.
-`ampdac.service` is not enabled at boot. The socket starts the daemon.
-
-Remove it with:
-
-~~~
-sudo dpkg -r ampdac-volumio
-~~~
-
-That restores the kernel route, removes the Info button, and removes the
-units.
-
-### moOde
-
-64-bit only. Tested path: moOde 10.3.6.
-
-~~~
-sudo dpkg -i ampdac-moode_0.3.25-1_arm64.deb
-~~~
-
-Configure → Audio → Output device lists the kernel DAC and
-**libampdac ·** the DAC name. Changing the list applies immediately, including
-during playback. The gap is the USB handoff. Clicks or a short pause are
-expected. MPD is not restarted and the queue stays. CamillaDSP and the moOde
-equaliser are not in the chain while libampdac is selected. The kernel entry
-is moOde's normal route, with resampling and automatic format conversion as
-moOde sets them. The daemon is socket-activated and is not enabled at boot.
-
-Remove it with:
-
-~~~
-sudo dpkg -r ampdac-moode
-~~~
-
-That puts the output back on the kernel card and removes the extra list entry.
-
 ## Utilities
 
-`/usr/bin/ampdac` is the same program on Debian, Volumio, and moOde.
-
 `ampdac show status` says which output is open, whether `ampdacd` is
-running, and which player holds the socket. On Volumio it also prints the
-web label, the `volumio` PCM route, and the MPD outputs.
+running, and which player holds the socket.
 
 `ampdac show transport` prints one screen for the DAC and the live stream.
 Nothing playing is `playback: idle`.
@@ -339,19 +281,12 @@ Artifacts: `build/libampdac.so`, `build/ampdacd`, `build/ampdac-cli`,
 `./build/ipc_smoke ./build/ampdacd` checks the socket without a DAC.
 `scripts/build-deb.sh` rebuilds the Debian package.
 `scripts/build-rpm.sh` rebuilds the rpm. It needs `rpmbuild`.
-`scripts/build-player-debs.sh` packs the Volumio and moOde packages from
-`volumio/ampdac/bin` and `moode/ampdac/bin`. It does not cross-compile.
-`scripts/build-volumio-plugin.sh` is the cross build. It needs a Zig
-toolchain and libusb sources.
 
 ## Troubleshooting
 
 - **`ampdac show transport` cannot reach the socket on Debian.** The user
   is not in group `audio`, or the login is from before `usermod`. Log in
   again.
-- **The DAC stays on the kernel card.** On Volumio the plugin is off, or
-  Playback Options still names the kernel card. On moOde the Output device
-  list still names the kernel card. `ampdac show status` prints the route.
 - **claim returns BUSY.** PipeWire, Pulse, or the kernel driver still holds
   the card. Stop that playback. On a desktop,
   `systemctl --user stop pipewire pipewire-pulse wireplumber`.
@@ -360,6 +295,7 @@ toolchain and libusb sources.
 - **Dropouts while the Pi is busy.** The daemon asks for `SCHED_FIFO`. The
   systemd unit grants `CAP_SYS_NICE`. A hand-built binary needs the same
   capability, or it runs on the normal scheduler.
+
 ## License
 
 [MIT](LICENSE). Same as upstream. Keep the copyright notices.

@@ -101,6 +101,13 @@ alternate включается на 0 дБ, поэтому первое экск
 которое снова читает 0 дБ, поток уже не паркует. Пока хост держит выход,
 USB-поток отдаёт тишину и кольцо не опустошает.
 
+Релиз 0.3.29 выбирает PCM alternate по дескрипторам ЦАП и в строгом режиме
+проверяет частоту через `GET_CUR`. Обычное ALSA-устройство `ampdac`
+остаётся в режиме совместимости, включая float и распознавание DoP.
+Строгий PCM включается отдельно. На старте транспорт
+держит номинальные размеры пакетов, пока три ответа feedback не попадут
+в ±0,2% от запрошенной частоты.
+
 Релиз 0.3.28 считает ЦАП с записываемым Feature Unit и HID-кнопками
 громкости принадлежащим хосту. Первый старт такого ЦАПа не громче −30 дБ.
 ЦАП с ручкой остаётся на единичном усилении сэмплов, ручка не трогается.
@@ -110,7 +117,7 @@ Linux читает кнопки ЦАПа в `ampdacd`. Android оставляе�
 На moOde есть отдельная разница: путь ядра по умолчанию передискретизирует в
 96 кГц. libampdac этого не делает, и на ЦАП приходит частота файла.
 
-## Строгий PCM в сборке из исходников
+## Строгий PCM
 
 Пример: `build/ampdac-cli play --strict track.flac`. Для ALSA добавьте
 `pcm.ampdac_strict { type ampdac strict true }` и выберите `ampdac_strict`
@@ -174,25 +181,18 @@ Linux читает кнопки ЦАПа в `ampdacd`. Android оставляе�
 
 ## Пакеты
 
-[v0.3.25](https://github.com/petergross82/libampdac/releases/tag/v0.3.25).
+[v0.3.29](https://github.com/petergross82/libampdac/releases/tag/v0.3.29).
+В этом релизе только пакеты для обычного Linux. Пакетов Volumio и moOde нет.
 
 | Пакет | Куда |
 | --- | --- |
-| `ampdac_0.3.25-1_amd64.deb` | Debian, Ubuntu, Linux Mint, Astra 1.8 (amd64). ALSA-устройство `ampdac` |
-| `ampdac-0.3.25-1.x86_64.rpm` | Fedora, RHEL 9, openSUSE. ALSA-устройство `ampdac`. Нужен glibc 2.34 или новее |
-| `ampdac-volumio_0.3.25-1_armhf.deb` | Volumio 3, 32-битный Pi |
-| `ampdac-volumio_0.3.25-1_arm64.deb` | Volumio 3, 64-битный Pi |
-| `ampdac-moode_0.3.25-1_arm64.deb` | moOde 10.3.6, только 64 бита |
-
-Пакет Volumio ставился через `dpkg` на 32-битный образ Volumio 3. Пакет moOde
-запускает тот установочный сценарий, который использовался на moOde 10.3.6. Оба
-образа — Raspberry Pi OS. Образ moOde, на котором проверяли, 64-битный; 32-битной
-сборки moOde нет.
+| `ampdac_0.3.29-1_amd64.deb` | Debian, Ubuntu, Linux Mint, Astra 1.8 (amd64). ALSA-устройство `ampdac` |
+| `ampdac-0.3.29-1.x86_64.rpm` | Fedora, RHEL 9, openSUSE. ALSA-устройство `ampdac`. Нужен glibc 2.34 или новее |
 
 ### Debian
 
 ~~~
-sudo apt install ./ampdac_0.3.25-1_amd64.deb
+sudo apt install ./ampdac_0.3.29-1_amd64.deb
 sudo usermod -aG audio "$USER"
 ~~~
 
@@ -229,77 +229,20 @@ sudo dpkg -r ampdac
 ### Fedora, RHEL, openSUSE
 
 ~~~
-sudo dnf install ./ampdac-0.3.25-1.x86_64.rpm
+sudo dnf install ./ampdac-0.3.29-1.x86_64.rpm
 sudo usermod -aG audio "$USER"
 ~~~
 
-На openSUSE команда установки — `sudo zypper install ./ampdac-0.3.25-1.x86_64.rpm`.
+На openSUSE команда установки — `sudo zypper install ./ampdac-0.3.29-1.x86_64.rpm`.
 Войдите в систему ещё раз, чтобы группа `audio` применилась. Пакет включает
 `ampdac.socket`. Демон, устройство ALSA и настройка плеера те же, что на Debian.
 
 Удаление: `sudo dnf remove ampdac` или `sudo zypper remove ampdac`.
 
-### Volumio 3
-
-На 32-битный образ ставьте пакет armhf, на 64-битный — arm64. Установка один раз
-перезапускает Volumio, чтобы процесс плагина подхватился.
-
-~~~
-sudo apt install ./ampdac-volumio_0.3.25-1_armhf.deb
-~~~
-
-Если **ampdac** выключен, включите его в Plugins → Installed plugins. В Playback
-Options тогда есть карта ядра и **libampdac ·** имя ЦАП. Смена выхода применяется
-сразу. MPD не перезапускается: выход закрывается и открывается снова, очередь
-остаётся. Пауза около двух секунд — это передача USB. На 32-битном образе Unplugged
-уходил на карту ядра и возвращался, позиция сохранялась.
-
-Кнопка Info в строке ampdac запускает `ampdac show transport`.
-
-Пункт ядра — обычный путь Volumio «разъём → железо». Пункт libampdac — это сокет.
-Пока выбран libampdac, повторная привязка USB не возвращает выход на HDMI.
-Громкость этого пункта — ручка ЦАП. `ampdac.service` при загрузке не включён.
-Демон запускает сокет.
-
-Удаление:
-
-~~~
-sudo dpkg -r ampdac-volumio
-~~~
-
-Это возвращает маршрут ядра, убирает кнопку Info и удаляет юниты.
-
-### moOde
-
-Только 64 бита. Проверенный путь: moOde 10.3.6.
-
-~~~
-sudo dpkg -i ampdac-moode_0.3.25-1_arm64.deb
-~~~
-
-В Configure → Audio → Output device есть ЦАП ядра и **libampdac ·** имя ЦАП. Смена
-в списке применяется сразу, в том числе во время воспроизведения. Пауза — это
-передача USB. Щелчки или короткая пауза ожидаемы. MPD не перезапускается, очередь
-остаётся. Пока выбран libampdac, CamillaDSP и эквалайзер moOde в цепь не входят.
-Пункт ядра — обычный маршрут moOde, с передискретизацией и автоматическим
-преобразованием формата, как их задаёт moOde. Демон запускается по сокету и при
-загрузке не включён.
-
-Удаление:
-
-~~~
-sudo dpkg -r ampdac-moode
-~~~
-
-Выход возвращается на карту ядра, лишний пункт списка пропадает.
-
 ## Утилиты
 
-`/usr/bin/ampdac` — одна и та же программа на Debian, Volumio и moOde.
-
 `ampdac show status` говорит, какой выход открыт, запущен ли `ampdacd` и какой
-плеер держит сокет. На Volumio дополнительно печатает подпись в веб-интерфейсе,
-PCM-маршрут `volumio` и выходы MPD.
+плеер держит сокет.
 
 `ampdac show transport` печатает один экран про ЦАП и живой поток. Если ничего не
 играет, будет `playback: idle`.
@@ -331,14 +274,10 @@ make
 `./build/ipc_smoke ./build/ampdacd` проверяет сокет без ЦАП.
 `scripts/build-deb.sh` пересобирает пакет Debian.
 `scripts/build-rpm.sh` пересобирает rpm. Ему нужен `rpmbuild`.
-`scripts/build-player-debs.sh` упаковывает пакеты Volumio и moOde из
-`volumio/ampdac/bin` и `moode/ampdac/bin`. Кросс-компиляцию он не делает.
-`scripts/build-volumio-plugin.sh` — кросс-сборка. Ей нужны набор Zig и исходники libusb.
 
 ## Если не работает
 
 - **`ampdac show transport` не достучался до сокета на Debian.** Пользователь не в группе `audio`, или вход в систему был до `usermod`. Войдите ещё раз.
-- **ЦАП остаётся на карте ядра.** На Volumio плагин выключен, или в Playback Options всё ещё указана карта ядра. На moOde в списке Output device всё ещё карта ядра. Маршрут печатает `ampdac show status`.
 - **claim возвращает BUSY.** Карту всё ещё держит PipeWire, Pulse или драйвер ядра. Остановите это воспроизведение. На рабочем столе: `systemctl --user stop pipewire pipewire-pulse wireplumber`.
 - **PCM сразу после DSD молчит.** После сессии DSD часам ЦАП нужно установиться. Следующее открытие повторяет установку часов.
 - **Пропадание звука, когда Pi занят.** Демон просит `SCHED_FIFO`. Юнит systemd выдаёт `CAP_SYS_NICE`. Собранному вручную бинарнику нужна та же capability, иначе он идёт на обычном планировщике.
